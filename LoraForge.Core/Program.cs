@@ -23,7 +23,8 @@ public static class Program
             {
                 "scan" => RunScan(rest),
                 "prep" => RunPrep(rest),
-                "caption" => RunCaptionAsync(rest).GetAwaiter().GetResult(),
+                "caption" => RunCaptionAsync(rest, forceWd14: false).GetAwaiter().GetResult(),
+                "wd14" => RunCaptionAsync(rest, forceWd14: true).GetAwaiter().GetResult(),
                 "tags" => RunTags(rest),
                 "emit" => RunEmit(rest),
                 "inspect" => RunInspect(rest),
@@ -165,7 +166,7 @@ public static class Program
         return 0;
     }
 
-    private static async Task<int> RunCaptionAsync(string[] args)
+    private static async Task<int> RunCaptionAsync(string[] args, bool forceWd14 = false)
     {
         if (HasFlag(args, "--list-models"))
         {
@@ -180,9 +181,16 @@ public static class Program
             return 0;
         }
 
-        if (args.Length < 1)
+        string engineArg = forceWd14 ? "wd14" : GetStringArg(args, "--engine", "vlm");
+        CaptionEngine engine = engineArg.Equals("wd14", StringComparison.OrdinalIgnoreCase) ||
+                               engineArg.Equals("onnx", StringComparison.OrdinalIgnoreCase)
+            ? CaptionEngine.Wd14Onnx
+            : CaptionEngine.VisionLlm;
+
+        string testImage = GetStringArg(args, "--test-image", "");
+        if (args.Length < 1 && string.IsNullOrWhiteSpace(testImage))
         {
-            Console.Error.WriteLine("Usage: lora-forge caption <dataset_dir> [--endpoint http://127.0.0.1:11434] [--model auto|<name>] [--style booru|natural|concept] [--prompt \"...\"] [--trigger word] [--concurrency 1] [--max 0] [--max-edge 512] [--overwrite] [--include-dupes] [--skip-near-dupes] [--no-index] [--allow-refusals] [--list-models]");
+            Console.Error.WriteLine("Usage: lora-forge caption <dataset_dir> [--engine wd14|vlm] [--wd14-model swinv2|vit|convnext|eva02|<repo>] [--threshold 0.35] [--char-threshold 0.75] [--include-rating] [--exclude-tags \"a,b\"] [--max-tags 45] [--endpoint http://127.0.0.1:11434] [--model auto|<name>] [--style booru|natural|concept] [--prompt \"...\"] [--trigger word] [--concurrency 1] [--max 0] [--max-edge 512] [--overwrite] [--include-dupes] [--skip-near-dupes] [--no-index] [--allow-refusals] [--test-image <img_path>] [--list-models]");
             return 2;
         }
 
@@ -194,15 +202,26 @@ public static class Program
         };
         string customPrompt = GetStringArg(args, "--prompt", "");
 
+        string dirArg = !string.IsNullOrWhiteSpace(testImage)
+            ? (Path.GetDirectoryName(Path.GetFullPath(testImage)) ?? ".")
+            : args[0];
+
         var opts = new AutoCaptionOptions
         {
-            DatasetDirectory = args[0],
+            DatasetDirectory = dirArg,
+            Engine = engine,
             EndpointUrl = GetStringArg(args, "--endpoint", "http://127.0.0.1:11434"),
             ModelName = GetStringArg(args, "--model", "auto"),
             ApiKey = GetStringArg(args, "--api-key", ""),
             TriggerWord = GetStringArg(args, "--trigger", ""),
             Style = style,
             Prompt = string.IsNullOrWhiteSpace(customPrompt) ? AutoCaptioner.GetPresetPrompt(style) : customPrompt,
+            Wd14ModelId = GetStringArg(args, "--wd14-model", Wd14Tagger.DefaultModelId),
+            Wd14Threshold = GetDoubleArg(args, "--threshold", 0.35),
+            Wd14CharacterThreshold = GetDoubleArg(args, "--char-threshold", 0.75),
+            Wd14IncludeRating = HasFlag(args, "--include-rating"),
+            Wd14ExcludeTags = GetStringArg(args, "--exclude-tags", ""),
+            MaxTagCount = GetIntArg(args, "--max-tags", 45),
             MaxConcurrency = GetIntArg(args, "--concurrency", 1),
             MaxImages = GetIntArg(args, "--max", 0),
             MaxVisionEdge = GetIntArg(args, "--max-edge", 512),
@@ -214,18 +233,45 @@ public static class Program
             RejectRefusals = !HasFlag(args, "--allow-refusals")
         };
 
+        if (!string.IsNullOrWhiteSpace(testImage))
+        {
+            var status = new Progress<string>(m => Console.WriteLine($"  [wd14] {m}"));
+            var single = opts.Engine == CaptionEngine.Wd14Onnx
+                ? await Wd14Tagger.TestSingleImageAsync(testImage, opts, status).ConfigureAwait(false)
+                : await AutoCaptioner.TestSingleImageAsync(testImage, opts).ConfigureAwait(false);
+            Console.WriteLine($"Single-Image Caption Test ({single.ResolvedModelName}, {single.ElapsedMilliseconds} ms):");
+            Console.WriteLine($"  Refusal : {single.WasRefusal}");
+            Console.WriteLine($"  Caption : {single.NormalizedCaption}");
+            Console.WriteLine($"  Raw     : {single.RawOutput}");
+            return 0;
+        }
+
         Console.WriteLine($"LoRA Forge Batch Auto-Captioner: {Path.GetFullPath(opts.DatasetDirectory)}");
-        Console.WriteLine($"  Endpoint / Model    : {opts.EndpointUrl} ({opts.ModelName}) | Style: {opts.Style}");
+        if (opts.Engine == CaptionEngine.Wd14Onnx)
+        {
+            Console.WriteLine($"  Engine / Model      : Local WD14 ONNX ({Wd14Tagger.ResolveModelId(opts.Wd14ModelId)} | th={opts.Wd14Threshold:0.00} | char={opts.Wd14CharacterThreshold:0.00})");
+        }
+        else
+        {
+            Console.WriteLine($"  Endpoint / Model    : {opts.EndpointUrl} ({opts.ModelName}) | Style: {opts.Style}");
+        }
 
         var progress = new Progress<(int Done, int Total, string File)>(p =>
         {
-            if (p.Done == p.Total || p.Done % 10 == 0)
+            if (p.Total <= 0)
+            {
+                Console.WriteLine($"  Status              : {p.File}");
+            }
+            else if (p.Done == p.Total || p.Done % 25 == 0 || p.Done <= 5)
             {
                 Console.WriteLine($"  Progress            : {p.Done:N0} / {p.Total:N0} ({p.File})");
             }
         });
 
-        var summary = await AutoCaptioner.CaptionDirectoryAsync(opts, progress).ConfigureAwait(false);
+        var summary = opts.Engine == CaptionEngine.Wd14Onnx
+            ? await Wd14Tagger.TagDirectoryAsync(opts, progress).ConfigureAwait(false)
+            : await AutoCaptioner.CaptionDirectoryAsync(opts, progress).ConfigureAwait(false);
+
         if (!string.IsNullOrWhiteSpace(summary.ResolvedModelName))
         {
             Console.WriteLine($"  Resolved Model      : {summary.ResolvedModelName}");
@@ -491,7 +537,8 @@ public static class Program
             Commands:
               scan        <dir> [--res 512|1024] [--min-side 384] [--max-aspect 2.2] [--no-hash] [--near-dupes] [--no-index] [--json]
               prep        <src> <dst> [--trigger word] [--repeats 5] [--res 512] [--flat] [--hardlink] [--near-dupes] [--no-index] [--dry-run]
-              caption     <dir> [--endpoint http://127.0.0.1:11434] [--model auto] [--trigger word] [--concurrency 1] [--include-dupes] [--skip-near-dupes] [--no-index] [--overwrite]
+              caption     <dir> [--engine wd14|vlm] [--wd14-model swinv2|vit|convnext|eva02] [--threshold 0.35] [--endpoint http://127.0.0.1:11434] [--model auto] [--trigger word] [--test-image <img_path>] [--overwrite]
+              wd14        <dir> [--wd14-model swinv2|vit|convnext|eva02] [--threshold 0.35] [--char-threshold 0.75] [--include-rating] [--trigger word] [--test-image <img_path>] [--overwrite]
               tags        <dir> [--top 25] [--prepend word] [--strip "a,b"] [--strip-noise] [--replace "old=new"] [--spaces] [--dry-run]
               emit        <out_dir> [--profile file.loraforge.json] [--name lora_v1] [--arch sd15|sdxl|ponyxl|flux1] [--backend cuda|tpu] [--tpu-type v6e-4]
               inspect     <adapter.safetensors> [--write-sidecar] [--trigger word]

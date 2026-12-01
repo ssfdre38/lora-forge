@@ -330,6 +330,13 @@ public sealed record SafeTensorsConversionSummary
     public long OutputFileBytes { get; init; }
 }
 
+/// <summary>Captioning backend engine used for dataset auto-captioning.</summary>
+public enum CaptionEngine
+{
+    VisionLlm,
+    Wd14Onnx
+}
+
 /// <summary>Caption formatting style guiding prompt presets and output normalization.</summary>
 public enum CaptionStyle
 {
@@ -338,10 +345,11 @@ public enum CaptionStyle
     ConceptFocus
 }
 
-/// <summary>Configuration for local/remote vision-model batch auto-captioning (Ollama or OpenAI-compatible VLM).</summary>
+/// <summary>Configuration for local/remote batch auto-captioning (Local WD14 ONNX Tagger or Ollama/OpenAI VLM).</summary>
 public sealed record AutoCaptionOptions
 {
     public required string DatasetDirectory { get; init; }
+    public CaptionEngine Engine { get; init; } = CaptionEngine.VisionLlm;
     public string EndpointUrl { get; init; } = "http://127.0.0.1:11434";
     /// <summary>Model tag to use; when blank or "auto", automatically selects the best detected vision model from the endpoint.</summary>
     public string ModelName { get; init; } = "auto";
@@ -349,6 +357,12 @@ public sealed record AutoCaptionOptions
     public string TriggerWord { get; init; } = "";
     public CaptionStyle Style { get; init; } = CaptionStyle.BooruTags;
     public string Prompt { get; init; } = AutoCaptioner.GetPresetPrompt(CaptionStyle.BooruTags);
+    /// <summary>Hugging Face repo ID or shorthand (swinv2, vit, convnext, eva02) for local WD14 ONNX tagging.</summary>
+    public string Wd14ModelId { get; init; } = Wd14Tagger.DefaultModelId;
+    public double Wd14Threshold { get; init; } = 0.35;
+    public double Wd14CharacterThreshold { get; init; } = 0.75;
+    public bool Wd14IncludeRating { get; init; } = false;
+    public string Wd14ExcludeTags { get; init; } = "";
     public bool OverwriteExisting { get; init; } = false;
     public bool SkipDuplicates { get; init; } = true;
     public bool SkipNearDuplicates { get; init; } = false;

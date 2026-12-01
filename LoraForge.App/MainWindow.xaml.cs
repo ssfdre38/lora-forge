@@ -494,16 +494,46 @@ public partial class MainWindow : Window
         var ct = _activeCts.Token;
 
         RunAutoCaptionBtn.IsEnabled = false;
+        TestCaptionBtn.IsEnabled = false;
         CapCancelBtn.IsEnabled = true;
 
         var opts = BuildAutoCaptionOptions(targetDir);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
 
-        PrepLogBox.Text = $"[AUTO-CAPTION STARTED]\nDirectory : {targetDir}\nEndpoint  : {opts.EndpointUrl} ({opts.ModelName}) | Style={opts.Style} | MaxEdge={opts.MaxVisionEdge}px, num_ctx={opts.OllamaNumCtx}\nScanning images...\n";
+        if (opts.Engine == CaptionEngine.Wd14Onnx)
+        {
+            PrepLogBox.Text = $"[AUTO-CAPTION STARTED — LOCAL WD14 ONNX]\nDirectory : {targetDir}\nModel     : {Wd14Tagger.ResolveModelId(opts.Wd14ModelId)} | Threshold={opts.Wd14Threshold:0.00} | Char={opts.Wd14CharacterThreshold:0.00} | Trigger='{opts.TriggerWord}'\nInitializing...\n";
+        }
+        else
+        {
+            string gemmaWarn = !AutoCaptioner.IsOpenAiCompatibleEndpoint(opts.EndpointUrl) &&
+                               opts.ModelName.Contains("gemma4", StringComparison.OrdinalIgnoreCase)
+                ? "[WARN] Ollama 0.40.x CPU runner has a known Gemma 4 mtmd vision spatial bug; prefer Local WD14 ONNX, Qwen-VL, or a standalone llama-server /v1 endpoint.\n"
+                : "";
+            PrepLogBox.Text = $"[AUTO-CAPTION STARTED — VISION LLM]\n{gemmaWarn}Directory : {targetDir}\nEndpoint  : {opts.EndpointUrl} ({opts.ModelName}) | Style={opts.Style} | MaxEdge={opts.MaxVisionEdge}px, num_ctx={opts.OllamaNumCtx}\nScanning images...\n";
+        }
+
         int loggedLive = 0;
         var progress = new Progress<(int Done, int Total, string File)>(p =>
         {
-            StatusText.Text = $"Auto-captioning {p.Done:N0} / {p.Total:N0}: {p.File}";
-            if (!p.File.StartsWith("[skip]", StringComparison.Ordinal) && loggedLive < 50)
+            if (p.Total <= 0)
+            {
+                StatusText.Text = p.File;
+                PrepLogBox.AppendText($"  {p.File}\n");
+                PrepLogBox.ScrollToEnd();
+                return;
+            }
+
+            string rateSuffix = "";
+            if (p.Done > 0 && sw.Elapsed.TotalSeconds > 1.0)
+            {
+                double rate = p.Done / sw.Elapsed.TotalSeconds;
+                double remSec = Math.Max(0, (p.Total - p.Done) / Math.Max(rate, 0.001));
+                rateSuffix = $" ({rate:0.1} img/s, ETA ~{TimeSpan.FromSeconds(remSec):hh\\:mm\\:ss})";
+            }
+
+            StatusText.Text = $"Auto-captioning {p.Done:N0} / {p.Total:N0}{rateSuffix}: {p.File}";
+            if (!p.File.StartsWith("[skip]", StringComparison.Ordinal) && (loggedLive < 60 || p.Done % 100 == 0 || p.Done == p.Total))
             {
                 loggedLive++;
                 PrepLogBox.AppendText($"  [{p.Done}/{p.Total}] {p.File}\n");
@@ -513,15 +543,26 @@ public partial class MainWindow : Window
 
         try
         {
-            var summary = await Task.Run(
-                () => AutoCaptioner.CaptionDirectoryAsync(
-                    opts,
-                    progress,
-                    ct,
-                    imagePreprocessor: WicPerceptualHasher.PrepareVisionJpeg,
-                    perceptualHashProvider: WicPerceptualHasher.ComputeDHash64),
-                ct);
+            AutoCaptionSummary summary = opts.Engine == CaptionEngine.Wd14Onnx
+                ? await Task.Run(
+                    () => Wd14Tagger.TagDirectoryAsync(
+                        opts,
+                        progress,
+                        ct,
+                        perceptualHashProvider: WicPerceptualHasher.ComputeDHash64),
+                    ct)
+                : await Task.Run(
+                    () => AutoCaptioner.CaptionDirectoryAsync(
+                        opts,
+                        progress,
+                        ct,
+                        imagePreprocessor: WicPerceptualHasher.PrepareVisionJpeg,
+                        perceptualHashProvider: WicPerceptualHasher.ComputeDHash64),
+                    ct);
+
+            sw.Stop();
             var sb = new StringBuilder(PrepLogBox.Text);
+            sb.AppendLine();
             if (!string.IsNullOrWhiteSpace(summary.ResolvedModelName))
             {
                 sb.AppendLine($"Resolved Model : {summary.ResolvedModelName}");
@@ -530,6 +571,7 @@ public partial class MainWindow : Window
             {
                 sb.AppendLine($"[STOPPED EARLY] {summary.AbortedReason}");
             }
+            sb.AppendLine($"Elapsed        : {sw.Elapsed:hh\\:mm\\:ss}");
             sb.AppendLine($"Total Images   : {summary.TotalImages:N0} (Skipped Dupes: {summary.SkippedDuplicateCount:N0} | Index Hits: {summary.IndexCacheHits:N0})");
             sb.AppendLine($"Captioned      : {summary.CaptionedCount:N0}");
             sb.AppendLine($"Skipped        : {summary.SkippedExistingCount:N0}");
@@ -541,9 +583,10 @@ public partial class MainWindow : Window
                 sb.AppendLine($"  ERR: {err}");
             }
             PrepLogBox.Text = sb.ToString();
+            PrepLogBox.ScrollToEnd();
             StatusText.Text = !string.IsNullOrWhiteSpace(summary.AbortedReason)
                 ? $"Auto-caption stopped early: {summary.AbortedReason}"
-                : $"Auto-caption complete: {summary.CaptionedCount:N0} written, {summary.SkippedDuplicateCount:N0} dupes skipped, {summary.RefusedCount:N0} refused, {summary.FailedCount:N0} failed.";
+                : $"Auto-caption complete in {sw.Elapsed:hh\\:mm\\:ss}: {summary.CaptionedCount:N0} written, {summary.SkippedDuplicateCount:N0} dupes skipped, {summary.RefusedCount:N0} refused, {summary.FailedCount:N0} failed.";
         }
         catch (OperationCanceledException)
         {
@@ -563,6 +606,23 @@ public partial class MainWindow : Window
         }
     }
 
+    private CaptionEngine GetSelectedCaptionEngine() => CapEngineBox.SelectedIndex == 0
+        ? CaptionEngine.Wd14Onnx
+        : CaptionEngine.VisionLlm;
+
+    private void CapEngine_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_isLoaded) return;
+        UpdateCaptionEnginePanels();
+    }
+
+    private void UpdateCaptionEnginePanels()
+    {
+        bool isWd14 = GetSelectedCaptionEngine() == CaptionEngine.Wd14Onnx;
+        Wd14SettingsPanel.Visibility = isWd14 ? Visibility.Visible : Visibility.Collapsed;
+        VlmSettingsPanel.Visibility = isWd14 ? Visibility.Collapsed : Visibility.Visible;
+    }
+
     private CaptionStyle GetSelectedCaptionStyle() => CapStyleBox.SelectedIndex switch
     {
         1 => CaptionStyle.NaturalLanguage,
@@ -577,15 +637,30 @@ public partial class MainWindow : Window
             ? AutoCaptioner.GetPresetPrompt(style)
             : CapPromptBox.Text.Trim();
 
+        string wd14Model = (CapWd14ModelBox.SelectedItem as ComboBoxItem)?.Content?.ToString()
+            ?? Wd14Tagger.DefaultModelId;
+        double wd14Thresh = double.TryParse(CapWd14ThresholdBox.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double th)
+            ? Math.Clamp(th, 0.05, 0.99) : 0.35;
+        double wd14CharThresh = double.TryParse(CapWd14CharThresholdBox.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double cth)
+            ? Math.Clamp(cth, 0.05, 0.99) : 0.75;
+        int maxTags = int.TryParse(CapMaxTagsBox.Text, out int mt) ? Math.Clamp(mt, 5, 120) : 45;
+
         return new AutoCaptionOptions
         {
             DatasetDirectory = targetDir,
+            Engine = GetSelectedCaptionEngine(),
             EndpointUrl = CapEndpointBox.Text.Trim(),
             ModelName = CapModelBox.Text.Trim(),
             ApiKey = CapApiKeyBox.Text.Trim(),
             TriggerWord = PrepTriggerBox.Text.Trim(),
             Style = style,
             Prompt = prompt,
+            Wd14ModelId = wd14Model,
+            Wd14Threshold = wd14Thresh,
+            Wd14CharacterThreshold = wd14CharThresh,
+            Wd14IncludeRating = CapWd14RatingCheck.IsChecked == true,
+            Wd14ExcludeTags = CapWd14ExcludeBox.Text.Trim(),
+            MaxTagCount = maxTags,
             MaxConcurrency = int.TryParse(CapConcurrencyBox.Text, out int c) ? Math.Clamp(c, 1, 16) : 1,
             MaxImages = int.TryParse(CapMaxBox.Text, out int mx) ? Math.Max(0, mx) : 0,
             OverwriteExisting = CapOverwriteCheck.IsChecked == true,
@@ -635,14 +710,25 @@ public partial class MainWindow : Window
         CapCancelBtn.IsEnabled = true;
 
         var opts = BuildAutoCaptionOptions(Path.GetDirectoryName(sampleImage) ?? ".");
-        PrepLogBox.Text = $"[SINGLE-IMAGE CAPTION TEST (non-destructive)]\nImage    : {sampleImage}\nEndpoint : {opts.EndpointUrl} ({opts.ModelName}) | Style={opts.Style}\nRunning...\n";
+        string engineDesc = opts.Engine == CaptionEngine.Wd14Onnx
+            ? $"Local WD14 ONNX ({Wd14Tagger.ResolveModelId(opts.Wd14ModelId)} | th={opts.Wd14Threshold:0.00})"
+            : $"{opts.EndpointUrl} ({opts.ModelName}) | Style={opts.Style}";
+
+        PrepLogBox.Text = $"[SINGLE-IMAGE CAPTION TEST (non-destructive)]\nImage  : {sampleImage}\nEngine : {engineDesc}\nRunning...\n";
         StatusText.Text = $"Testing caption on {Path.GetFileName(sampleImage)}...";
+
+        var statusProgress = new Progress<string>(msg =>
+        {
+            StatusText.Text = msg;
+            PrepLogBox.AppendText($"  {msg}\n");
+            PrepLogBox.ScrollToEnd();
+        });
 
         try
         {
-            var res = await Task.Run(
-                () => AutoCaptioner.TestSingleImageAsync(sampleImage, opts, ct, imagePreprocessor: WicPerceptualHasher.PrepareVisionJpeg),
-                ct);
+            SingleCaptionTestResult res = opts.Engine == CaptionEngine.Wd14Onnx
+                ? await Task.Run(() => Wd14Tagger.TestSingleImageAsync(sampleImage, opts, statusProgress, ct), ct)
+                : await Task.Run(() => AutoCaptioner.TestSingleImageAsync(sampleImage, opts, ct, imagePreprocessor: WicPerceptualHasher.PrepareVisionJpeg), ct);
 
             PrepLogBox.Text = $"""
                 [SINGLE-IMAGE CAPTION TEST COMPLETE]
@@ -654,11 +740,11 @@ public partial class MainWindow : Window
                 --- NORMALIZED CAPTION (what gets written to .txt) ---
                 {(string.IsNullOrEmpty(res.NormalizedCaption) ? "(rejected / empty)" : res.NormalizedCaption)}
 
-                --- RAW MODEL OUTPUT ---
+                --- RAW MODEL / TAGGER OUTPUT ---
                 {res.RawOutput}
                 """;
             StatusText.Text = res.WasRefusal
-                ? $"Test image was REFUSED by {res.ResolvedModelName} ({res.ElapsedMilliseconds / 1000.0:0.0}s) — try another model or prompt."
+                ? $"Test image was REFUSED by {res.ResolvedModelName} ({res.ElapsedMilliseconds / 1000.0:0.0}s) — try WD14 or another model."
                 : $"Test caption succeeded on {res.ResolvedModelName} in {res.ElapsedMilliseconds / 1000.0:0.00}s.";
         }
         catch (OperationCanceledException)
@@ -1172,6 +1258,21 @@ public partial class MainWindow : Window
             PrepIncludeDupes.IsChecked = proj.Prep.IncludeDuplicates;
 
             CapTargetDirBox.Text = proj.AutoCaption.DatasetDirectory;
+            CapEngineBox.SelectedIndex = proj.AutoCaption.Engine == CaptionEngine.VisionLlm ? 1 : 0;
+            UpdateCaptionEnginePanels();
+            string resolvedWd14 = Wd14Tagger.ResolveModelId(proj.AutoCaption.Wd14ModelId);
+            CapWd14ModelBox.SelectedIndex = resolvedWd14 switch
+            {
+                "SmilingWolf/wd-vit-tagger-v3" => 1,
+                "SmilingWolf/wd-convnext-tagger-v3" => 2,
+                "SmilingWolf/wd-eva02-large-tagger-v3" => 3,
+                _ => 0
+            };
+            CapWd14ThresholdBox.Text = proj.AutoCaption.Wd14Threshold.ToString("0.##", CultureInfo.InvariantCulture);
+            CapWd14CharThresholdBox.Text = proj.AutoCaption.Wd14CharacterThreshold.ToString("0.##", CultureInfo.InvariantCulture);
+            CapWd14RatingCheck.IsChecked = proj.AutoCaption.Wd14IncludeRating;
+            CapWd14ExcludeBox.Text = proj.AutoCaption.Wd14ExcludeTags;
+            CapMaxTagsBox.Text = proj.AutoCaption.MaxTagCount.ToString();
             CapEndpointBox.Text = proj.AutoCaption.EndpointUrl;
             CapModelBox.Text = proj.AutoCaption.ModelName;
             CapStyleBox.SelectedIndex = proj.AutoCaption.Style switch

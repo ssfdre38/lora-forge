@@ -44,6 +44,7 @@ public static class TestRunner
             Test("AutoCaptionerRefusalGuardStylesAndJsonlSync", () => TestAutoCaptionerRefusalStylesAndSyncAsync(tempRoot).GetAwaiter().GetResult());
             Test("PersistentIndexCacheHitsAndIncrementalUpdates", () => TestPersistentIndexCache(tempRoot));
             Test("AutoCaptionerSkipsExactAndNearDuplicates", () => TestAutoCaptionerSkipsDuplicatesAsync(tempRoot).GetAwaiter().GetResult());
+            Test("Wd14TaggerModelResolutionFormattingAndProtocol", () => TestWd14TaggerHelpers(tempRoot));
         }
         finally
         {
@@ -994,6 +995,62 @@ public static class TestRunner
 
         Assert(optOutCalls == 2 && optOutSummary.SkippedDuplicateCount == 0 && optOutSummary.SkippedExistingCount == 2,
             $"Opt-out expected 2 new calls + 2 existing + 0 dupe skips, got calls={optOutCalls}, dupes={optOutSummary.SkippedDuplicateCount}, existing={optOutSummary.SkippedExistingCount}");
+    }
+
+    private static void TestWd14TaggerHelpers(string root)
+    {
+        // 1. Model shorthand resolution.
+        Assert(Wd14Tagger.ResolveModelId("swinv2") == "SmilingWolf/wd-swinv2-tagger-v3", "swinv2 alias mismatch");
+        Assert(Wd14Tagger.ResolveModelId("vit") == "SmilingWolf/wd-vit-tagger-v3", "vit alias mismatch");
+        Assert(Wd14Tagger.ResolveModelId("convnext") == "SmilingWolf/wd-convnext-tagger-v3", "convnext alias mismatch");
+        Assert(Wd14Tagger.ResolveModelId("eva02") == "SmilingWolf/wd-eva02-large-tagger-v3", "eva02 alias mismatch");
+        Assert(Wd14Tagger.ResolveModelId("custom/my-wd-tagger") == "custom/my-wd-tagger", "Custom repo passthrough mismatch");
+
+        // 2. Danbooru tag formatting preserves kaomoji underscores while spacing normal tags.
+        Assert(Wd14Tagger.FormatDanbooruTag("long_hair") == "long hair", "Expected underscores replaced with spaces");
+        Assert(Wd14Tagger.FormatDanbooruTag("full_body") == "full body", "Expected full_body -> full body");
+        Assert(Wd14Tagger.FormatDanbooruTag("^_^") == "^_^", "Kaomoji ^_^ must keep underscore");
+        Assert(Wd14Tagger.FormatDanbooruTag("o_o") == "o_o", "Kaomoji o_o must keep underscore");
+
+        // 3. Single-image worker JSON protocol parser.
+        string fakeStdout = """
+            loading model...
+            {"caption":"my_tok, 1girl, solo, full body, standing, long hair","rating":"general (0.94)","characters":[{"tag":"frieren","score":0.89}],"general_tags":[{"tag":"1girl","score":0.99},{"tag":"full body","score":0.87}],"elapsed_ms":312,"provider":"CPUExecutionProvider"}
+            """;
+        var parsed = Wd14Tagger.ParseSingleTestJson(fakeStdout, "sample.png", "SmilingWolf/wd-swinv2-tagger-v3");
+        Assert(!parsed.WasRefusal, "WD14 should never flag refusal");
+        Assert(parsed.ElapsedMilliseconds == 312, $"Unexpected elapsed_ms: {parsed.ElapsedMilliseconds}");
+        Assert(parsed.NormalizedCaption == "my_tok, 1girl, solo, full body, standing, long hair", $"Caption mismatch: {parsed.NormalizedCaption}");
+        Assert(parsed.RawOutput.Contains("frieren (0.89)") && parsed.RawOutput.Contains("full body (0.87)"),
+            $"Expected raw breakdown with scores, got: {parsed.RawOutput}");
+
+        // 4. Worker script emission + project profile roundtrip with WD14 engine settings.
+        string py = Wd14Tagger.EmitWorkerScript();
+        Assert(py.Contains("Image.alpha_composite") && py.Contains("ORT_ENABLE_ALL") && py.Contains("selected_tags.csv"),
+            "WD14 worker script missing alpha compositing or ONNX session setup");
+
+        string profPath = Path.Combine(root, "wd14.loraforge.json");
+        var proj = new LoraForgeProjectFile
+        {
+            DatasetDirectory = root,
+            AutoCaption = new AutoCaptionOptions
+            {
+                DatasetDirectory = root,
+                Engine = CaptionEngine.Wd14Onnx,
+                Wd14ModelId = "SmilingWolf/wd-vit-tagger-v3",
+                Wd14Threshold = 0.30,
+                Wd14CharacterThreshold = 0.80,
+                Wd14IncludeRating = true,
+                Wd14ExcludeTags = "watermark, signature",
+                MaxTagCount = 50
+            }
+        };
+        ProjectProfileStore.Save(profPath, proj);
+        var loaded = ProjectProfileStore.Load(profPath);
+        Assert(loaded.AutoCaption.Engine == CaptionEngine.Wd14Onnx, "Project Engine roundtrip failed");
+        Assert(loaded.AutoCaption.Wd14ModelId == "SmilingWolf/wd-vit-tagger-v3", "Project Wd14ModelId roundtrip failed");
+        Assert(Math.Abs(loaded.AutoCaption.Wd14Threshold - 0.30) < 0.0001 && loaded.AutoCaption.Wd14IncludeRating,
+            "Project WD14 threshold/rating roundtrip failed");
     }
 
     private static void WriteGradientBmp(string path, int w, int h, bool invert)

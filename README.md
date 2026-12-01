@@ -10,7 +10,7 @@ LoRA Forge eliminates fragile local Python web UIs and manual folder-prep hacks 
 - **Scale-Aware Aspect Bucketing & Inline Curation**: Auto-scales `64px`-quantized aspect buckets for 512px through 1024px+ (SDXL/FLUX), flags low-resolution and extreme-aspect outliers, and includes a virtualized filter/search grid with live image preview and inline `.txt` caption editing.
 - **Zero-Copy Hardlink Staging**: Non-destructively exports curated Kohya repeat folders (`train/{repeats}_{trigger}`) or flat `diffusers`/Hugging Face `imagefolder` layouts (`train/images` + `metadata.jsonl`) using OS-level hardlinks when on the same drive (automatic copy fallback across drives).
 - **Caption Tag Analytics & Bulk Hygiene (`CaptionCurator`)**: Computes dataset-wide tag coverage histograms, flags common scraping noise tags (`watermark`, `signature`, `twitter username`, `lowres`, etc.), and runs dry-run/apply bulk trigger prepend, tag stripping, find/replace, deduplication, underscore cleanup, and automatic `metadata.jsonl` synchronization.
-- **Local VLM & Cloud Auto-Captioning**: Built-in resumable concurrent batch captioner for Ollama (`/api/generate`) and OpenAI-compatible Vision APIs (`/v1/chat/completions`), plus optional cloud-side `auto_caption.py` (WD14 Tagger v3 / Florence-2) emitted directly inside CUDA/TPU job bundles.
+- **Local WD14 Tagger v3 (ONNX), VLM & Cloud Auto-Captioning**: Built-in **Local WD14 Tagger v3** (`SmilingWolf/wd-swinv2-tagger-v3`, `vit`, `convnext`, `eva02-large`) running via an isolated private ONNX Runtime venv for fast CPU/GPU Danbooru body, anatomy, pose, clothing, and character tagging with zero VLM refusals; resumable Ollama (`/api/generate`) and OpenAI-compatible Vision LLM (`/v1/chat/completions`) support with refusal guard, non-destructive 1-image preview, per-request system override, and `.loraforge-index.json` duplicate skipping; plus cloud-side `auto_caption.py` (WD14 / Florence-2) emitted inside CUDA/TPU job bundles.
 - **Multi-Chip Cloud TPU & CUDA Emitters (Haven-Native Export)**: Generates validated `sd-scripts` runners (including split-weight FLUX.1 `networks.lora_flux` + `--sdpa`) and multi-chip `xmp.spawn` + `MpDeviceLoader` `bf16` `torch_xla` scripts for SD 1.5, SDXL/Pony XL (dual CLIP + `added_cond_kwargs`), and FLUX.1 (DiT + T5 + rectified flow) that export **Haven Diffusion / `stable-diffusion.cpp`-native** `unet.*`/`transformer.*` `.lora_down`/`.lora_up`/`.alpha` `.safetensors` checkpoints with periodic epoch saving.
 - **SafeTensors Audit, PEFT→Haven Converter & Live Haven Bridge**: Reads LoRA rank, alpha, recommended weight, tensor-key architecture, triggers, and top tags; flags raw PEFT `base_model.model.*` compatibility issues and fixes them in milliseconds via streaming zero-RAM binary conversion (`lora-forge convert`); supports `.loraforge.json` project profiles, one-click Haven `.json` sidecar deployment, and live `sd-server` `/api/telemetry` probing + smoke-test rendering.
 
@@ -29,8 +29,10 @@ dotnet run -- test
 dotnet run -- --help
 dotnet run -- scan /path/to/dataset --res 1024 --min-side 640 --near-dupes
 dotnet run -- prep /path/to/raw /path/to/staged --trigger my_style --repeats 5 --hardlink
-dotnet run -- caption /path/to/staged --trigger my_style                          # auto-detects fastest local vision model
-dotnet run -- caption --list-models --endpoint http://127.0.0.1:11434           # inspect detected vision models
+dotnet run -- wd14 /path/to/dataset --trigger my_style --wd14-model swinv2       # fast local WD14 ONNX tagging (zero refusals)
+dotnet run -- wd14 --test-image /path/to/sample.png --trigger my_style           # non-destructive 1-image WD14 preview
+dotnet run -- caption /path/to/staged --trigger my_style                         # auto-detects fastest local VLM model
+dotnet run -- caption --list-models --endpoint http://127.0.0.1:11434            # inspect detected Ollama vision models
 dotnet run -- tags /path/to/staged --strip-noise --prepend my_style --spaces
 dotnet run -- emit /path/to/job --arch sdxl --backend tpu --tpu-type v6e-4 --name my_lora
 dotnet run -- inspect /path/to/adapter.safetensors --write-sidecar

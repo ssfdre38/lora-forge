@@ -507,68 +507,115 @@
                                 </StackPanel>
                             </Border>
 
-                            <!-- BATCH VLM AUTO-CAPTIONER PANEL -->
+                            <!-- BATCH AUTO-CAPTIONER PANEL (LOCAL WD14 ONNX + OLLAMA/OPENAI VLM) -->
                             <Border Grid.Column="1" Background="#141923" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="8" Padding="14">
                                 <StackPanel>
-                                    <TextBlock Text="BATCH AUTO-CAPTIONER (OLLAMA / OPENAI VLM)" FontSize="11" FontWeight="Bold" Foreground="#06B6D4" Margin="0,0,0,10"/>
+                                    <TextBlock Text="BATCH AUTO-CAPTIONER (LOCAL WD14 ONNX / VLM)" FontSize="11" FontWeight="Bold" Foreground="#06B6D4" Margin="0,0,0,8"/>
+
+                                    <TextBlock Text="Caption Engine" Foreground="#94A3B8" FontSize="11.5" Margin="0,0,0,4"/>
+                                    <ComboBox x:Name="CapEngineBox" SelectedIndex="0" SelectionChanged="CapEngine_Changed" Margin="0,0,0,8">
+                                        <ComboBoxItem Content="Local WD14 Tagger v3 (ONNX — Fast CPU, Zero Refusals, Body/Pose Tags)"/>
+                                        <ComboBoxItem Content="Ollama / OpenAI Vision LLM (VLM)"/>
+                                    </ComboBox>
 
                                     <TextBlock Text="Target Directory (defaults to Staged or Scanned folder)" Foreground="#94A3B8" FontSize="11.5" Margin="0,0,0,4"/>
                                     <TextBox x:Name="CapTargetDirBox" Margin="0,0,0,8"/>
 
-                                    <TextBlock Text="Vision Endpoint (Ollama :11434 or OpenAI .../v1)" Foreground="#94A3B8" FontSize="11.5" Margin="0,0,0,4"/>
-                                    <Grid Margin="0,0,0,8">
+                                    <!-- WD14 LOCAL ONNX SETTINGS -->
+                                    <StackPanel x:Name="Wd14SettingsPanel" Visibility="Visible">
+                                        <TextBlock Text="WD14 Model (downloads once to HF cache; runs offline after)" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,3"/>
+                                        <ComboBox x:Name="CapWd14ModelBox" SelectedIndex="0" Margin="0,0,0,8">
+                                            <ComboBoxItem Content="SmilingWolf/wd-swinv2-tagger-v3" ToolTip="Recommended CPU balance (~446 MB)"/>
+                                            <ComboBoxItem Content="SmilingWolf/wd-vit-tagger-v3" ToolTip="Fastest on CPU (~360 MB)"/>
+                                            <ComboBoxItem Content="SmilingWolf/wd-convnext-tagger-v3" ToolTip="Fast ConvNeXt CNN (~370 MB)"/>
+                                            <ComboBoxItem Content="SmilingWolf/wd-eva02-large-tagger-v3" ToolTip="Highest accuracy (~1.2 GB)"/>
+                                        </ComboBox>
+
+                                        <UniformGrid Columns="3" Margin="0,0,0,8">
+                                            <StackPanel Margin="0,0,8,0">
+                                                <TextBlock Text="Tag Threshold" Foreground="#94A3B8" FontSize="11"/>
+                                                <TextBox x:Name="CapWd14ThresholdBox" Text="0.35" ToolTip="Confidence threshold for general body/pose/clothing/style tags (0.25–0.45 typical)"/>
+                                            </StackPanel>
+                                            <StackPanel Margin="0,0,8,0">
+                                                <TextBlock Text="Character Thresh" Foreground="#94A3B8" FontSize="11"/>
+                                                <TextBox x:Name="CapWd14CharThresholdBox" Text="0.75" ToolTip="Confidence threshold for recognized character names (set 0.99 to disable)"/>
+                                            </StackPanel>
+                                            <StackPanel>
+                                                <TextBlock Text="Max Tags" Foreground="#94A3B8" FontSize="11"/>
+                                                <TextBox x:Name="CapMaxTagsBox" Text="45" ToolTip="Cap tag count to fit CLIP's 77-token window"/>
+                                            </StackPanel>
+                                        </UniformGrid>
+
+                                        <TextBlock Text="Exclude Tags (optional, comma-separated)" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,3"/>
+                                        <TextBox x:Name="CapWd14ExcludeBox" Text="" Margin="0,0,0,6" ToolTip="Optional tags to filter out, e.g. watermark, signature, english text"/>
+                                        <CheckBox x:Name="CapWd14RatingCheck" Content="Include Danbooru rating tag (e.g. rating explicit / rating general)" IsChecked="False" Margin="0,0,0,6"/>
+                                    </StackPanel>
+
+                                    <!-- OLLAMA / OPENAI VLM SETTINGS -->
+                                    <StackPanel x:Name="VlmSettingsPanel" Visibility="Collapsed">
+                                        <TextBlock Text="Vision Endpoint (Ollama :11434 or OpenAI .../v1)" Foreground="#94A3B8" FontSize="11.5" Margin="0,0,0,4"/>
+                                        <Grid Margin="0,0,0,8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBox x:Name="CapEndpointBox" Grid.Column="0" Text="http://127.0.0.1:11434" Margin="0,0,8,0"/>
+                                            <Button x:Name="DetectCapModelsBtn" Grid.Column="1" Content="Detect Models" Style="{StaticResource SecondaryBtn}" Padding="10,6" Click="DetectCapModels_Click"/>
+                                        </Grid>
+
+                                        <Grid Margin="0,0,0,8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="1.2*"/>
+                                                <ColumnDefinition Width="1*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" Margin="0,0,8,0">
+                                                <TextBlock Text="Model Name (auto-detected)" Foreground="#94A3B8" FontSize="11"/>
+                                                <TextBox x:Name="CapModelBox" Text="auto"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="1">
+                                                <TextBlock Text="Detected Endpoint Models" Foreground="#94A3B8" FontSize="11"/>
+                                                <ComboBox x:Name="CapDetectedModelsBox" SelectionChanged="CapDetectedModels_Changed"/>
+                                            </StackPanel>
+                                        </Grid>
+
+                                        <UniformGrid Columns="3" Margin="0,0,0,8">
+                                            <StackPanel Margin="0,0,8,0">
+                                                <TextBlock Text="Caption Style Preset" Foreground="#94A3B8" FontSize="11"/>
+                                                <ComboBox x:Name="CapStyleBox" SelectedIndex="0" SelectionChanged="CapStyle_Changed">
+                                                    <ComboBoxItem Content="Booru Tags (SD1.5/SDXL/Pony)"/>
+                                                    <ComboBoxItem Content="Natural Language (FLUX.1)"/>
+                                                    <ComboBoxItem Content="Concept / Style Focus"/>
+                                                </ComboBox>
+                                            </StackPanel>
+                                            <StackPanel Margin="0,0,8,0">
+                                                <TextBlock Text="Concurrency" Foreground="#94A3B8" FontSize="11"/>
+                                                <TextBox x:Name="CapConcurrencyBox" Text="1" ToolTip="Keep 1 on CPU-only Ollama; raise to 2-4 on multi-GPU or cloud APIs"/>
+                                            </StackPanel>
+                                            <StackPanel>
+                                                <TextBlock Text="API Key (optional)" Foreground="#94A3B8" FontSize="11"/>
+                                                <TextBox x:Name="CapApiKeyBox" Text=""/>
+                                            </StackPanel>
+                                        </UniformGrid>
+
+                                        <TextBlock Text="Caption Prompt (editable — saved in project profile)" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,3"/>
+                                        <TextBox x:Name="CapPromptBox" TextWrapping="Wrap" Height="50" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" FontSize="11.5" Margin="0,0,0,6"/>
+                                        <CheckBox x:Name="CapRejectRefusalsCheck" Content="Reject VLM refusals (never write refusals to .txt)" IsChecked="True" Margin="0,0,0,6"/>
+                                    </StackPanel>
+
+                                    <!-- SHARED BATCH CONTROLS -->
+                                    <Grid Margin="0,0,0,6">
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
                                             <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="90"/>
+                                            <ColumnDefinition Width="*"/>
                                         </Grid.ColumnDefinitions>
-                                        <TextBox x:Name="CapEndpointBox" Grid.Column="0" Text="http://127.0.0.1:11434" Margin="0,0,8,0"/>
-                                        <Button x:Name="DetectCapModelsBtn" Grid.Column="1" Content="Detect Models" Style="{StaticResource SecondaryBtn}" Padding="10,6" Click="DetectCapModels_Click"/>
+                                        <TextBlock Grid.Column="0" Text="Max Images (0 = all):" Foreground="#94A3B8" FontSize="11" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                        <TextBox Grid.Column="1" x:Name="CapMaxBox" Text="0" ToolTip="Max images to process (0 = all); set e.g. 10 for a quick trial batch"/>
                                     </Grid>
-
-                                    <Grid Margin="0,0,0,8">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="1.2*"/>
-                                            <ColumnDefinition Width="1*"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
-                                            <TextBlock Text="Model Name (auto-detected)" Foreground="#94A3B8" FontSize="11"/>
-                                            <TextBox x:Name="CapModelBox" Text="auto"/>
-                                        </StackPanel>
-                                        <StackPanel Grid.Column="1">
-                                            <TextBlock Text="Detected Endpoint Models" Foreground="#94A3B8" FontSize="11"/>
-                                            <ComboBox x:Name="CapDetectedModelsBox" SelectionChanged="CapDetectedModels_Changed"/>
-                                        </StackPanel>
-                                    </Grid>
-
-                                    <UniformGrid Columns="3" Margin="0,0,0,8">
-                                        <StackPanel Margin="0,0,8,0">
-                                            <TextBlock Text="Caption Style Preset" Foreground="#94A3B8" FontSize="11"/>
-                                            <ComboBox x:Name="CapStyleBox" SelectedIndex="0" SelectionChanged="CapStyle_Changed">
-                                                <ComboBoxItem Content="Booru Tags (SD1.5/SDXL/Pony)"/>
-                                                <ComboBoxItem Content="Natural Language (FLUX.1)"/>
-                                                <ComboBoxItem Content="Concept / Style Focus"/>
-                                            </ComboBox>
-                                        </StackPanel>
-                                        <StackPanel Margin="0,0,8,0">
-                                            <TextBlock Text="Concurrency / Max" Foreground="#94A3B8" FontSize="11"/>
-                                            <UniformGrid Columns="2">
-                                                <TextBox x:Name="CapConcurrencyBox" Text="1" Margin="0,0,4,0" ToolTip="Keep 1 on CPU-only Ollama; raise to 2-4 on multi-GPU or cloud APIs"/>
-                                                <TextBox x:Name="CapMaxBox" Text="0" ToolTip="Max images (0 = all); set e.g. 5 to test"/>
-                                            </UniformGrid>
-                                        </StackPanel>
-                                        <StackPanel>
-                                            <TextBlock Text="API Key (optional)" Foreground="#94A3B8" FontSize="11"/>
-                                            <TextBox x:Name="CapApiKeyBox" Text=""/>
-                                        </StackPanel>
-                                    </UniformGrid>
-
-                                    <TextBlock Text="Caption Prompt (editable — saved in project profile)" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,3"/>
-                                    <TextBox x:Name="CapPromptBox" TextWrapping="Wrap" Height="54" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" FontSize="11.5" Margin="0,0,0,6"/>
 
                                     <WrapPanel>
                                         <CheckBox x:Name="CapOverwriteCheck" Content="Overwrite existing .txt" IsChecked="False" Margin="0,2,14,2"/>
-                                        <CheckBox x:Name="CapRejectRefusalsCheck" Content="Reject VLM refusals" IsChecked="True" Margin="0,2,14,2" ToolTip="Never write 'I cannot describe this image...' into training .txt files"/>
-                                        <CheckBox x:Name="CapSkipDupesCheck" Content="Skip exact dupes (SHA-256)" IsChecked="True" Margin="0,2,14,2" ToolTip="Skip exact duplicate hashes using .loraforge-index.json before sending frames to VLM"/>
+                                        <CheckBox x:Name="CapSkipDupesCheck" Content="Skip exact dupes (SHA-256)" IsChecked="True" Margin="0,2,14,2" ToolTip="Skip exact duplicate hashes using .loraforge-index.json"/>
                                         <CheckBox x:Name="CapSkipNearDupesCheck" Content="Skip near-dupes (dHash)" IsChecked="False" Margin="0,2,0,2" ToolTip="Skip lower-resolution perceptual near-duplicates using 64-bit dHash"/>
                                     </WrapPanel>
 
