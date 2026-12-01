@@ -84,12 +84,11 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
             continue
 
         full_stem = f"{root_prefix}.{stem}"
-        converted[full_stem + suffix] = tensor.detach().to("cpu", dtype=dtype).contiguous()
+        converted[full_stem + suffix] = tensor.detach().to("cpu", dtype=dtype).contiguous().clone()
         seen_stems.add(full_stem)
 
-    alpha_scalar = torch.tensor(float(lora_alpha), dtype=torch.float32)
     for stem in sorted(seen_stems):
-        converted[stem + ".alpha"] = alpha_scalar
+        converted[stem + ".alpha"] = torch.tensor(float(lora_alpha), dtype=torch.float32)
 
     meta = dict(metadata)
     meta["alpha"] = str(lora_alpha)
@@ -1721,12 +1720,14 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
             Exports Haven Diffusion / stable-diffusion.cpp-native .safetensors ({{rootPrefix}}.*.lora_down/up + .alpha).
             '''
             import argparse
+            import ctypes
             import gc
             import hashlib
             import json
             import math
             import os
             import shutil
+            import sys
             import time
             from pathlib import Path
 
@@ -1757,7 +1758,75 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
             {{SharedHavenLoraExportPython}}
 
 
-            def configure_cpu_runtime(requested_threads: int):
+            def detect_system_ram_gb() -> float:
+                try:
+                    if os.name == "nt":
+                        class MEMORYSTATUSEX(ctypes.Structure):
+                            _fields_ = [
+                                ("dwLength", ctypes.c_ulong),
+                                ("dwMemoryLoad", ctypes.c_ulong),
+                                ("ullTotalPhys", ctypes.c_ulonglong),
+                                ("ullAvailPhys", ctypes.c_ulonglong),
+                                ("ullTotalPageFile", ctypes.c_ulonglong),
+                                ("ullAvailPageFile", ctypes.c_ulonglong),
+                                ("ullTotalVirtual", ctypes.c_ulonglong),
+                                ("ullAvailVirtual", ctypes.c_ulonglong),
+                                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                            ]
+                        st = MEMORYSTATUSEX()
+                        st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+                        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                            return st.ullTotalPhys / (1024.0 ** 3)
+                    elif Path("/proc/meminfo").exists():
+                        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                            if line.startswith("MemTotal:"):
+                                kb = int(line.split()[1])
+                                return kb / (1024.0 ** 2)
+                except Exception:
+                    pass
+                return 16.0
+
+
+            def detect_hw_bf16() -> tuple[bool, str]:
+                cap = "UNKNOWN"
+                try:
+                    cap = str(torch.backends.cpu.get_cpu_capability())
+                except Exception:
+                    pass
+                up = cap.upper()
+                has_hw = ("BF16" in up) or ("AMX" in up)
+                try:
+                    if hasattr(torch.cpu, "_is_amx_tile_supported") and torch.cpu._is_amx_tile_supported():
+                        has_hw = True
+                except Exception:
+                    pass
+                return has_hw, cap
+
+
+            def resolve_cpu_precision(mode: str, has_hw_bf16: bool) -> bool:
+                m = (mode or "auto").lower()
+                if m == "bf16":
+                    return True
+                if m == "fp32":
+                    return False
+                # Avoid slow software BF16 emulation on pre-AVX512-BF16 / AVX2 CPUs (e.g. Coffee Lake Xeon).
+                return has_hw_bf16
+
+
+            def resolve_grad_checkpoint(mode: str, ram_gb: float) -> bool:
+                m = (mode or "auto").lower()
+                if m == "on":
+                    return True
+                if m == "off":
+                    return False
+                if ARCH_KIND == "sd15":
+                    return ram_gb < 16.0
+                if ARCH_KIND in ("sdxl", "ponyxl"):
+                    return ram_gb < 40.0
+                return True
+
+
+            def configure_cpu_runtime(requested_threads: int, precision_mode: str, grad_ckpt_mode: str) -> tuple[bool, bool, float]:
                 logical = os.cpu_count() or 4
                 physical_est = max(1, logical // 2) if logical >= 4 else logical
                 threads = requested_threads if requested_threads > 0 else physical_est
@@ -1766,7 +1835,17 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                     torch.set_num_interop_threads(max(1, min(2, threads // 2)))
                 except RuntimeError:
                     pass
-                print(f"[CPU-TRAIN] PyTorch {torch.__version__} | arch={ARCH_KIND} | threads={threads} (logical={logical})", flush=True)
+                ram_gb = detect_system_ram_gb()
+                hw_bf16, isa = detect_hw_bf16()
+                use_bf16 = resolve_cpu_precision(precision_mode, hw_bf16)
+                use_ckpt = resolve_grad_checkpoint(grad_ckpt_mode, ram_gb)
+                print(
+                    f"[CPU-TRAIN] PyTorch {torch.__version__} | arch={ARCH_KIND} | ISA={isa} (hw_bf16={hw_bf16}) | "
+                    f"compute={'bf16' if use_bf16 else 'fp32'} | grad_ckpt={'on' if use_ckpt else 'off'} | "
+                    f"RAM={ram_gb:.1f}GB | threads={threads}/{logical}",
+                    flush=True,
+                )
+                return use_bf16, use_ckpt, ram_gb
 
 
             def discover_samples(data_dir: Path, max_samples: int) -> list[tuple[Path, str]]:
@@ -1949,11 +2028,13 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                 ap.add_argument("--max-steps", type=int, default=0, help="Stop after N optimizer steps (0 = full epochs)")
                 ap.add_argument("--max-samples", type=int, default=0, help="Optional cap on cached samples for quick smoke tests")
                 ap.add_argument("--threads", type=int, default=0)
+                ap.add_argument("--precision", choices=["auto", "fp32", "bf16"], default="auto")
+                ap.add_argument("--grad-checkpoint", choices=["auto", "on", "off"], default="auto")
                 ap.add_argument("--no-bf16", action="store_true")
                 args = ap.parse_args()
 
-                configure_cpu_runtime(args.threads)
-                use_bf16 = not args.no_bf16
+                prec_arg = "fp32" if args.no_bf16 else args.precision
+                use_bf16, use_grad_ckpt, _ = configure_cpu_runtime(args.threads, prec_arg, args.grad_checkpoint)
 
                 data_dir = Path(args.data_dir)
                 out_dir = Path(args.out_dir)
@@ -1999,11 +2080,15 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                         noise_scheduler = DDPMScheduler.from_pretrained(args.model, subfolder="scheduler")
                     target_modules = ["to_k", "to_q", "to_v", "to_out.0"]
 
-                backbone.enable_gradient_checkpointing()
+                if use_grad_ckpt:
+                    backbone.enable_gradient_checkpointing()
+                use_channels_last = ARCH_KIND in ("sd15", "sdxl", "ponyxl")
+                if use_channels_last:
+                    backbone = backbone.to(memory_format=torch.channels_last)
                 lora_cfg = LoraConfig(r=LORA_RANK, lora_alpha=LORA_ALPHA, init_lora_weights="gaussian", target_modules=target_modules)
                 model = get_peft_model(backbone, lora_cfg)
                 trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-                print(f"[CPU-TRAIN] LoRA ready (rank={LORA_RANK}, alpha={LORA_ALPHA}, trainable params={trainable:,})", flush=True)
+                print(f"[CPU-TRAIN] LoRA ready (rank={LORA_RANK}, alpha={LORA_ALPHA}, channels_last={use_channels_last}, trainable params={trainable:,})", flush=True)
 
                 optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=LR, weight_decay=1e-2)
                 steps_per_epoch = max(1, math.ceil(len(cache_files) / max(1, BATCH_SIZE * GRAD_ACCUM)))
@@ -2025,6 +2110,8 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                         batch_idxs = order[batch_start:batch_start + BATCH_SIZE]
                         loaded = [torch.load(cache_files[i], map_location="cpu", weights_only=True) for i in batch_idxs]
                         latents = torch.stack([x["latents"] for x in loaded], dim=0).float()
+                        if use_channels_last and latents.ndim == 4:
+                            latents = latents.to(memory_format=torch.channels_last)
                         prompt_embeds = torch.stack([x["prompt_embeds"] for x in loaded], dim=0).float()
                         bsz = latents.shape[0]
                         noise = torch.randn_like(latents)
@@ -2132,12 +2219,14 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
             training the 3D transformer LoRA in bf16/oneDNN, exporting Haven-native diffusion_model.* SafeTensors.
             '''
             import argparse
+            import ctypes
             import gc
             import hashlib
             import json
             import math
             import os
             import shutil
+            import sys
             import time
             from pathlib import Path
 
@@ -2202,14 +2291,21 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                 ap.add_argument("--max-steps", type=int, default=0)
                 ap.add_argument("--max-samples", type=int, default=0)
                 ap.add_argument("--threads", type=int, default=0)
+                ap.add_argument("--precision", choices=["auto", "fp32", "bf16"], default="auto")
                 ap.add_argument("--no-bf16", action="store_true")
                 args = ap.parse_args()
 
                 logical = os.cpu_count() or 4
                 threads = args.threads if args.threads > 0 else max(1, logical // 2)
                 torch.set_num_threads(threads)
-                use_bf16 = not args.no_bf16
-                print(f"[CPU-VIDEO-TRAIN] PyTorch {torch.__version__} | {WIDTH}x{HEIGHT}x{NUM_FRAMES}@{TARGET_FPS}fps | threads={threads}", flush=True)
+                isa = "UNKNOWN"
+                try:
+                    isa = str(torch.backends.cpu.get_cpu_capability())
+                except Exception:
+                    pass
+                hw_bf16 = ("BF16" in isa.upper()) or ("AMX" in isa.upper())
+                use_bf16 = False if (args.no_bf16 or args.precision == "fp32") else (True if args.precision == "bf16" else hw_bf16)
+                print(f"[CPU-VIDEO-TRAIN] PyTorch {torch.__version__} | ISA={isa} (compute={'bf16' if use_bf16 else 'fp32'}) | {WIDTH}x{HEIGHT}x{NUM_FRAMES}@{TARGET_FPS}fps | threads={threads}", flush=True)
 
                 clips = discover_clips(Path(args.data_dir), args.max_samples)
                 if not clips:

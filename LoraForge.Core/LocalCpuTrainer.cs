@@ -214,6 +214,8 @@ public static class LocalCpuTrainer
         };
         psi.Environment["PYTHONUNBUFFERED"] = "1";
         psi.Environment["HF_HUB_DISABLE_PROGRESS_BARS"] = "1";
+        psi.Environment["KMP_BLOCKTIME"] = "0";
+        psi.Environment["OMP_WAIT_POLICY"] = "PASSIVE";
         foreach (string a in arguments)
         {
             psi.ArgumentList.Add(a);

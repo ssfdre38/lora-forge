@@ -1201,12 +1201,16 @@ public static class TestRunner
                 $"LocalCpu {arch} missing run_cpu launchers");
             Assert(plan.EmittedFiles[pyKey].Contains("export_haven_lora_safetensors"),
                 $"LocalCpu {arch} must export Haven-native SafeTensors");
+            Assert(!plan.EmittedFiles[pyKey].Contains("converted[stem + \".alpha\"] = alpha_scalar"),
+                $"LocalCpu {arch} must allocate an independent .alpha tensor per layer to avoid SafeTensors shared-memory errors");
             Assert(plan.EmittedFiles[pyKey].Contains("torch.amp.autocast(\"cpu\""),
                 $"LocalCpu {arch} must use CPU bf16 autocast");
             if (!isVid && arch != BaseModelArch.Flux1)
             {
                 Assert(plan.EmittedFiles[pyKey].Contains("from_single_file"),
                     $"LocalCpu {arch} should support local .safetensors checkpoints via from_single_file");
+                Assert(plan.EmittedFiles[pyKey].Contains("resolve_cpu_precision") && plan.EmittedFiles[pyKey].Contains("channels_last"),
+                    $"LocalCpu {arch} should include ISA-aware precision and channels_last CPU tuning");
             }
         }
 
