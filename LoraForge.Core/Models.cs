@@ -29,7 +29,23 @@ public enum BaseModelArch
     Sd15,
     Sdxl,
     PonyXl,
-    Flux1
+    Flux1,
+    Wan21,
+    Wan22,
+    Ltx2
+}
+
+/// <summary>Flags explaining why a video/animated clip is recommended for exclusion during video LoRA curation.</summary>
+[Flags]
+public enum VideoExclusionFlags
+{
+    None = 0,
+    CorruptClip = 1 << 0,
+    DuplicateHash = 1 << 1,
+    LowResolution = 1 << 2,
+    TooShort = 1 << 3,
+    TooLong = 1 << 4,
+    ExtremeAspectRatio = 1 << 5
 }
 
 /// <summary>Target training execution runtime.</summary>
@@ -187,6 +203,10 @@ public sealed record TrainingProfile
     public int NetworkDim { get; init; } = 32;
     public int NetworkAlpha { get; init; } = 16;
     public int Resolution { get; init; } = 1024;
+    /// <summary>Target FPS for Video LoRA architectures (Wan 2.1: 16, Wan 2.2 / LTX-2: 24).</summary>
+    public int VideoFps { get; init; } = 16;
+    /// <summary>Target frame count per clip for Video LoRA architectures (4n+1 for Wan, 8n+1 for LTX-2; e.g. 49).</summary>
+    public int VideoFrameCount { get; init; } = 49;
     public double UnetLearningRate { get; init; } = 1e-4;
     public double TextEncoderLearningRate { get; init; } = 5e-5;
     public int WarmupSteps { get; init; } = 100;
@@ -439,4 +459,130 @@ public sealed record DatasetIndexDocument
     public int NearDuplicateCount { get; init; }
     public Dictionary<string, DatasetIndexEntry> Entries { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public List<DuplicateGroupEntry> DuplicateGroups { get; init; } = new();
+}
+
+/// <summary>Options controlling Video LoRA clip auditing (MP4, WebM, GIF, APNG, MOV, MKV).</summary>
+public sealed record VideoScanOptions
+{
+    public int MinShortSide { get; init; } = 320;
+    public double MinDurationSeconds { get; init; } = 0.8;
+    public double MaxDurationSeconds { get; init; } = 60.0;
+    public double MaxAspectRatio { get; init; } = 2.40;
+    public bool ComputeContentHashes { get; init; } = true;
+    public bool UseFfprobe { get; init; } = true;
+}
+
+/// <summary>Metadata collected for a single animated/video clip inside a dataset folder.</summary>
+public sealed record VideoClipEntry
+{
+    public required string FullPath { get; init; }
+    public required string RelativePath { get; init; }
+    public required string Subfolder { get; init; }
+    public required long SizeBytes { get; init; }
+    public required string Extension { get; init; }
+    public required MediaFormat Format { get; init; }
+    public int Width { get; init; }
+    public int Height { get; init; }
+    public double Fps { get; init; }
+    public double DurationSeconds { get; init; }
+    public int FrameCount { get; init; }
+    public string Codec { get; init; } = "";
+    public bool HasAudio { get; init; }
+    public string? Sha256 { get; init; }
+    public string? DuplicateOf { get; init; }
+    public bool HasCaption { get; init; }
+    public string? CaptionPreview { get; init; }
+    public VideoExclusionFlags Flags { get; init; }
+
+    public double AspectRatio => (Width > 0 && Height > 0)
+        ? Math.Max((double)Width / Height, (double)Height / Width)
+        : 0.0;
+
+    public bool IsCleanCandidate => Flags == VideoExclusionFlags.None;
+}
+
+/// <summary>Aggregated video clip audit report across a dataset directory tree.</summary>
+public sealed record VideoAuditReport
+{
+    public required string RootDirectory { get; init; }
+    public required DateTimeOffset ScannedAtUtc { get; init; }
+    public required VideoScanOptions Options { get; init; }
+    public bool UsedFfprobe { get; init; }
+    public int TotalClips { get; init; }
+    public int CleanClipCount { get; init; }
+    public int CorruptCount { get; init; }
+    public int DuplicateCount { get; init; }
+    public int LowResCount { get; init; }
+    public int TooShortCount { get; init; }
+    public int TooLongCount { get; init; }
+    public int ExtremeAspectCount { get; init; }
+    public int ClipsWithCaptions { get; init; }
+    public long TotalBytes { get; init; }
+    public long CleanBytes { get; init; }
+    public double TotalDurationSeconds { get; init; }
+    public IReadOnlyDictionary<string, int> ExtensionCounts { get; init; } = new Dictionary<string, int>();
+    public IReadOnlyList<VideoClipEntry> Entries { get; init; } = Array.Empty<VideoClipEntry>();
+}
+
+/// <summary>Options controlling Video LoRA dataset staging and ffmpeg normalization.</summary>
+public sealed record VideoPrepOptions
+{
+    public required string SourceDirectory { get; init; }
+    public required string OutputDirectory { get; init; }
+    public string TriggerWord { get; init; } = "motion_style";
+    public int TargetWidth { get; init; } = 832;
+    public int TargetHeight { get; init; } = 480;
+    public int TargetFps { get; init; } = 16;
+    public int TargetFrameCount { get; init; } = 49;
+    public bool TranscodeWithFfmpeg { get; init; } = true;
+    public bool StripAudio { get; init; } = true;
+    public bool HardlinkCleanMp4WhenPossible { get; init; } = true;
+    public bool PreserveExistingCaptions { get; init; } = true;
+    public string DefaultFallbackCaption { get; init; } = "";
+    public bool IncludeLowResolution { get; init; }
+    public bool IncludeTooShort { get; init; }
+    public bool IncludeTooLong { get; init; }
+    public bool IncludeDuplicates { get; init; }
+    public bool DryRun { get; init; }
+}
+
+/// <summary>Summary produced after running VideoDatasetEngine.PrepareAsync.</summary>
+public sealed record VideoPrepSummary
+{
+    public required string OutputVideoDirectory { get; init; }
+    public required string ManifestPath { get; init; }
+    public required string MusubiTomlPath { get; init; }
+    public int ExportedClips { get; init; }
+    public int TranscodedClips { get; init; }
+    public int HardlinkedClips { get; init; }
+    public int CopiedClips { get; init; }
+    public int CaptionsPreserved { get; init; }
+    public int CaptionsWritten { get; init; }
+    public int SkippedClips { get; init; }
+    public int FailedClips { get; init; }
+    public long ExportedBytes { get; init; }
+    public bool DryRun { get; init; }
+    public IReadOnlyList<string> Errors { get; init; } = Array.Empty<string>();
+}
+
+/// <summary>Options controlling multi-keyframe video clip auto-captioning.</summary>
+public sealed record VideoCaptionOptions
+{
+    public required string DatasetDirectory { get; init; }
+    public CaptionEngine Engine { get; init; } = CaptionEngine.Wd14Onnx;
+    public string TriggerWord { get; init; } = "";
+    public int KeyframesPerClip { get; init; } = 3;
+    public string Wd14ModelId { get; init; } = Wd14Tagger.DefaultModelId;
+    public double Wd14Threshold { get; init; } = 0.35;
+    public double Wd14CharacterThreshold { get; init; } = 0.75;
+    public bool Wd14IncludeRating { get; init; } = false;
+    public string Wd14ExcludeTags { get; init; } = "";
+    public string EndpointUrl { get; init; } = "http://127.0.0.1:11434";
+    public string ModelName { get; init; } = "auto";
+    public string? ApiKey { get; init; }
+    public string Prompt { get; init; } = "Describe the subject, appearance, clothing, setting, and implied motion in 2 concise factual sentences for video LoRA training. Output only the description with no preamble.";
+    public bool OverwriteExisting { get; init; } = false;
+    public bool SkipDuplicates { get; init; } = true;
+    public int MaxTagCount { get; init; } = 45;
+    public int MaxClips { get; init; } = 0;
 }

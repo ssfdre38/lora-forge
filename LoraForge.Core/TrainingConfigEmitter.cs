@@ -36,8 +36,21 @@ public static class TrainingConfigEmitter
                 1024, "AstraliteHeart/pony-diffusion-v6-xl", "sdxl_train_network.py", 2, 14.5, "Pony XL"),
             [BaseModelArch.Flux1] = new(
                 "FLUX.1-dev", "Flux.1 D", "flux-1-dev",
-                1024, "black-forest-labs/FLUX.1-dev", "flux_train_network.py", 1, 21.5, "FLUX.1")
+                1024, "black-forest-labs/FLUX.1-dev", "flux_train_network.py", 1, 21.5, "FLUX.1"),
+            [BaseModelArch.Wan21] = new(
+                "Wan 2.1 T2V (Video)", "Wan 2.1", "wan-2.1-t2v",
+                480, "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", "wan_train_network.py", 1, 16.5, "Wan 2.1"),
+            [BaseModelArch.Wan22] = new(
+                "Wan 2.2 TI2V / A14B (Video)", "Wan 2.2", "wan-2.2-ti2v",
+                512, "Wan-AI/Wan2.2-TI2V-5B-Diffusers", "wan_train_network.py", 1, 22.0, "Wan 2.2"),
+            [BaseModelArch.Ltx2] = new(
+                "LTX-2.3 / LTX-2.5 (Video)", "LTX-2", "ltx-2.5",
+                512, "Lightricks/LTX-2.5", "ltx_train_network.py", 1, 24.0, "LTX-2")
         };
+
+    /// <summary>Returns true if the target architecture trains temporal video LoRA adapters.</summary>
+    public static bool IsVideoArchitecture(BaseModelArch arch) =>
+        arch is BaseModelArch.Wan21 or BaseModelArch.Wan22 or BaseModelArch.Ltx2;
 
     private const string SharedHavenLoraExportPython = """
 def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, lora_alpha: float, dtype, metadata: dict):
@@ -91,6 +104,7 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
         string trigger = "concept_style")
     {
         ArchSpec spec = ArchTable[arch];
+        bool isVideo = IsVideoArchitecture(arch);
         return new TrainingProfile
         {
             ProjectName = projectName,
@@ -99,8 +113,12 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
             Backend = backend,
             BaseModelId = spec.DefaultModelId,
             Resolution = spec.DefaultResolution,
+            VideoFps = arch == BaseModelArch.Wan21 ? 16 : 24,
+            VideoFrameCount = 49,
+            BatchSize = isVideo ? 1 : 4,
+            GradientAccumulation = isVideo ? 2 : 1,
             MixedPrecision = arch == BaseModelArch.Sd15 && backend == ComputeTarget.CudaSdScripts ? "fp16" : "bf16",
-            NetworkDim = arch == BaseModelArch.Flux1 ? 16 : 32,
+            NetworkDim = (arch == BaseModelArch.Flux1 || isVideo) ? 16 : 32,
             NetworkAlpha = 16
         };
     }
@@ -203,8 +221,15 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
 
         if (profile.EmitCloudAutoCaptioner)
         {
-            string engine = profile.Architecture == BaseModelArch.Flux1 ? "florence2" : "wd14";
-            files["auto_caption.py"] = AutoCaptioner.EmitCloudAutoCaptionScript(profile.TriggerWord, engine);
+            if (IsVideoArchitecture(profile.Architecture))
+            {
+                files["auto_caption_video.py"] = VideoDatasetEngine.EmitCloudVideoAutoCaptionScript(profile.TriggerWord, keyframesPerClip: 3);
+            }
+            else
+            {
+                string engine = profile.Architecture == BaseModelArch.Flux1 ? "florence2" : "wd14";
+                files["auto_caption.py"] = AutoCaptioner.EmitCloudAutoCaptionScript(profile.TriggerWord, engine);
+            }
         }
 
         if (profile.EmitHavenSidecar)
@@ -242,6 +267,11 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
 
     private static Dictionary<string, string> EmitCudaBundle(TrainingProfile p, ArchSpec spec, int totalSteps, double estVramGb)
     {
+        if (IsVideoArchitecture(p.Architecture))
+        {
+            return EmitVideoCudaBundle(p, spec, totalSteps, estVramGb);
+        }
+
         string baseModel = string.IsNullOrWhiteSpace(p.BaseModelId) ? spec.DefaultModelId : p.BaseModelId;
         string safeTrigger = DatasetPrepEngine.SanitizeFolderToken(p.TriggerWord);
         string safeProject = DatasetPrepEngine.SanitizeFolderToken(p.ProjectName);
@@ -409,6 +439,11 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
 
     private static Dictionary<string, string> EmitCloudTpuBundle(TrainingProfile p, ArchSpec spec, int totalSteps, double estVramGb, int tpuChips)
     {
+        if (IsVideoArchitecture(p.Architecture))
+        {
+            return EmitVideoCloudTpuBundle(p, spec, totalSteps, estVramGb, tpuChips);
+        }
+
         string baseModel = string.IsNullOrWhiteSpace(p.BaseModelId) ? spec.DefaultModelId : p.BaseModelId;
         string safeProject = DatasetPrepEngine.SanitizeFolderToken(p.ProjectName);
         string runtimeVersion = ResolveTpuRuntimeVersion(p.TpuAcceleratorType);
@@ -1073,6 +1108,492 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                     final_path = OUT_DIR / f"{PROJECT_NAME}.safetensors"
                     export_haven_lora_safetensors(transformer, final_path, "transformer", LORA_ALPHA, torch.bfloat16, build_metadata(global_step))
                     xm.master_print(f"Saved Haven-ready FLUX SafeTensors LoRA to {final_path}")
+
+
+            if __name__ == "__main__":
+                xmp.spawn(train_worker, args=())
+            """;
+    }
+
+    private static Dictionary<string, string> EmitVideoCudaBundle(TrainingProfile p, ArchSpec spec, int totalSteps, double estVramGb)
+    {
+        string baseModel = string.IsNullOrWhiteSpace(p.BaseModelId) ? spec.DefaultModelId : p.BaseModelId;
+        string safeProject = DatasetPrepEngine.SanitizeFolderToken(p.ProjectName);
+        int fps = Math.Clamp(p.VideoFps, 8, 60);
+        int frames = Math.Clamp(p.VideoFrameCount, 17, 161);
+        int height = Math.Max(256, (p.Resolution / 16) * 16);
+        int width = p.Architecture == BaseModelArch.Wan21 ? 832 : (int)(Math.Round(height * 16.0 / 9.0 / 16.0) * 16);
+        if (width < height) width = height;
+        int warmup = Math.Min(p.WarmupSteps, Math.Max(10, totalSteps / 10));
+        string lrStr = p.UnetLearningRate.ToString("G", CultureInfo.InvariantCulture);
+
+        string toml = $"""
+            # Generated by LoRA Forge ({spec.DisplayName} / CUDA musubi-tuner)
+            [general]
+            resolution = [{width}, {height}]
+            caption_extension = ".txt"
+            batch_size = {Math.Max(1, p.BatchSize)}
+            enable_bucket = true
+            bucket_no_upscale = false
+
+            [[datasets]]
+            video_directory = "./videos"
+            cache_directory = "./cache_latents"
+            target_frames = [{frames}]
+            frame_extraction = "head"
+            source_fps = {fps}.0
+            """;
+
+        string autoCapHook = p.EmitCloudAutoCaptioner
+            ? $$"""
+            if [ "${AUTO_CAPTION:-0}" = "1" ]; then
+              echo "[LoRA Forge] Running cloud video keyframe auto-captioner before caching..."
+              python3 ./auto_caption_video.py --dir ./videos --manifest ./metadata.jsonl --trigger "{{p.TriggerWord}}"
+            fi
+
+            """
+            : string.Empty;
+
+        string sh;
+        if (p.Architecture == BaseModelArch.Ltx2)
+        {
+            sh = $$"""
+                #!/usr/bin/env bash
+                set -euo pipefail
+
+                # LoRA Forge Video LoRA CUDA Runner ({{spec.DisplayName}} via musubi-tuner / diffusers)
+                # Resolution: {{width}}x{{height}} @ {{fps}} fps ({{frames}} frames) | Total steps: {{totalSteps}}
+                DIT_PATH="${LTX_DIT_PATH:-./models/ltx-2.5-diffusion-model.safetensors}"
+                VAE_PATH="${LTX_VAE_PATH:-./models/ltx-2.5-video-vae-conv-bf16.safetensors}"
+                LLM_PATH="${LTX_LLM_PATH:-./models/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors}"
+                OUT_DIR="./output/{{safeProject}}"
+                mkdir -p "$OUT_DIR" ./cache_latents
+
+                {{autoCapHook}}echo "[1/3] Caching LTX-2 video latents..."
+                python3 musubi-tuner/src/musubi_tuner/ltx_cache_latents.py \
+                  --dataset_config ./dataset_video.toml \
+                  --vae "$VAE_PATH"
+
+                echo "[2/3] Caching LTX-2 text encoder outputs..."
+                python3 musubi-tuner/src/musubi_tuner/ltx_cache_text_encoder_outputs.py \
+                  --dataset_config ./dataset_video.toml \
+                  --text_encoder "$LLM_PATH" \
+                  --batch_size 8
+
+                echo "[3/3] Training LTX-2 Video LoRA..."
+                accelerate launch --num_cpu_threads_per_process 4 --mixed_precision {{p.MixedPrecision}} \
+                  musubi-tuner/src/musubi_tuner/{{spec.SdScriptsEntrypoint}} \
+                  --dit "$DIT_PATH" \
+                  --dataset_config ./dataset_video.toml \
+                  --sdpa \
+                  --mixed_precision {{p.MixedPrecision}} \
+                  --fp8_base \
+                  --optimizer_type adamw8bit \
+                  --learning_rate {{lrStr}} \
+                  --lr_scheduler cosine \
+                  --lr_warmup_steps {{warmup}} \
+                  --gradient_checkpointing \
+                  --gradient_accumulation_steps {{p.GradientAccumulation}} \
+                  --max_train_epochs {{p.Epochs}} \
+                  --save_every_n_epochs 2 \
+                  --network_module networks.lora_ltx \
+                  --network_dim {{p.NetworkDim}} \
+                  --network_alpha {{p.NetworkAlpha}} \
+                  --timestep_sampling shift \
+                  --discrete_flow_shift 2.05 \
+                  --output_dir "$OUT_DIR" \
+                  --output_name "{{safeProject}}"
+
+                if [ -f "./{{safeProject}}.json" ]; then
+                  cp "./{{safeProject}}.json" "$OUT_DIR/{{safeProject}}.json"
+                fi
+                """;
+        }
+        else
+        {
+            string wanTask = p.Architecture == BaseModelArch.Wan22 ? "ti2v-5B" : "t2v-1.3B";
+            string vaeDefault = p.Architecture == BaseModelArch.Wan22 ? "./models/wan_2.2_vae.safetensors" : "./models/wan_2.1_vae.safetensors";
+            double flowShift = p.Architecture == BaseModelArch.Wan22 ? 5.0 : 3.0;
+            sh = $$"""
+                #!/usr/bin/env bash
+                set -euo pipefail
+
+                # LoRA Forge Video LoRA CUDA Runner ({{spec.DisplayName}} via musubi-tuner)
+                # Task: {{wanTask}} | Resolution: {{width}}x{{height}} @ {{fps}} fps ({{frames}} frames) | Total steps: {{totalSteps}}
+                WAN_TASK="${WAN_TASK:-{{wanTask}}}"
+                DIT_PATH="${WAN_DIT_PATH:-./models/wan_dit_bf16.safetensors}"
+                VAE_PATH="${WAN_VAE_PATH:-{{vaeDefault}}}"
+                T5_PATH="${WAN_T5_PATH:-./models/umt5_xxl_fp16.safetensors}"
+                OUT_DIR="./output/{{safeProject}}"
+                mkdir -p "$OUT_DIR" ./cache_latents
+
+                {{autoCapHook}}echo "[1/3] Caching Wan video VAE latents..."
+                python3 musubi-tuner/src/musubi_tuner/wan_cache_latents.py \
+                  --dataset_config ./dataset_video.toml \
+                  --vae "$VAE_PATH"
+
+                echo "[2/3] Caching UMT5-XXL text encoder outputs..."
+                python3 musubi-tuner/src/musubi_tuner/wan_cache_text_encoder_outputs.py \
+                  --dataset_config ./dataset_video.toml \
+                  --t5 "$T5_PATH" \
+                  --batch_size 8
+
+                echo "[3/3] Training Wan Video LoRA..."
+                accelerate launch --num_cpu_threads_per_process 4 --mixed_precision {{p.MixedPrecision}} \
+                  musubi-tuner/src/musubi_tuner/{{spec.SdScriptsEntrypoint}} \
+                  --task "$WAN_TASK" \
+                  --dit "$DIT_PATH" \
+                  --dataset_config ./dataset_video.toml \
+                  --sdpa \
+                  --mixed_precision {{p.MixedPrecision}} \
+                  --fp8_base \
+                  --optimizer_type adamw8bit \
+                  --learning_rate {{lrStr}} \
+                  --lr_scheduler cosine \
+                  --lr_warmup_steps {{warmup}} \
+                  --gradient_checkpointing \
+                  --gradient_accumulation_steps {{p.GradientAccumulation}} \
+                  --max_train_epochs {{p.Epochs}} \
+                  --save_every_n_epochs 2 \
+                  --network_module networks.lora_wan \
+                  --network_dim {{p.NetworkDim}} \
+                  --network_alpha {{p.NetworkAlpha}} \
+                  --timestep_sampling shift \
+                  --discrete_flow_shift {{flowShift.ToString("0.##", CultureInfo.InvariantCulture)}} \
+                  --output_dir "$OUT_DIR" \
+                  --output_name "{{safeProject}}"
+
+                if [ -f "./{{safeProject}}.json" ]; then
+                  cp "./{{safeProject}}.json" "$OUT_DIR/{{safeProject}}.json"
+                fi
+                """;
+        }
+
+        string readme = $"""
+            LoRA Forge — Video LoRA CUDA Execution Guide ({spec.DisplayName})
+            Project        : {safeProject}
+            Trigger Token  : {p.TriggerWord}
+            Base Model     : {baseModel}
+            Video Bucket   : {width}x{height} @ {fps} fps, {frames} frames
+            Total Steps    : {totalSteps:N0} ({p.Epochs} epochs @ batch {p.BatchSize} x accum {p.GradientAccumulation})
+            Est. VRAM      : ~{estVramGb:0.0} GB VRAM ({spec.VramTag}, {p.MixedPrecision} + fp8_base)
+
+            1. Clone kohya-ss/musubi-tuner alongside this folder with torch+CUDA+bitsandbytes+ffmpeg.
+            2. Place your normalized video dataset clips + sibling .txt captions at ./videos/
+               (produced by LoRA Forge Video Studio or `lora-forge video-prep`).
+            3. Set weight env vars (WAN_DIT_PATH / WAN_VAE_PATH / WAN_T5_PATH or LTX_*_PATH) and run:
+                 bash ./train_video_lora.sh   (or AUTO_CAPTION=1 bash ./train_video_lora.sh)
+            4. Copy ./output/{safeProject}/{safeProject}.safetensors and {safeProject}.json into Haven Diffusion's models/lora-models/ directory.
+            """;
+
+        return new Dictionary<string, string>
+        {
+            ["dataset_video.toml"] = toml,
+            ["train_video_lora.sh"] = sh,
+            ["README_RUN.txt"] = readme
+        };
+    }
+
+    private static Dictionary<string, string> EmitVideoCloudTpuBundle(TrainingProfile p, ArchSpec spec, int totalSteps, double estVramGb, int tpuChips)
+    {
+        string baseModel = string.IsNullOrWhiteSpace(p.BaseModelId) ? spec.DefaultModelId : p.BaseModelId;
+        string safeProject = DatasetPrepEngine.SanitizeFolderToken(p.ProjectName);
+        string runtimeVersion = ResolveTpuRuntimeVersion(p.TpuAcceleratorType);
+        string spotFlag = p.UseSpotTpu ? " \\\n  --spot" : string.Empty;
+        int warmup = Math.Min(p.WarmupSteps, Math.Max(10, totalSteps / 10));
+        int fps = Math.Clamp(p.VideoFps, 8, 60);
+        int frames = Math.Clamp(p.VideoFrameCount, 17, 161);
+        int height = Math.Max(256, (p.Resolution / 16) * 16);
+        int width = p.Architecture == BaseModelArch.Wan21 ? 832 : (int)(Math.Round(height * 16.0 / 9.0 / 16.0) * 16);
+        if (width < height) width = height;
+
+        string tpuPy = EmitVideoTpuScript(p, spec, baseModel, safeProject, warmup, width, height, fps, frames);
+
+        string extraUploadFiles = string.Empty;
+        if (p.EmitCloudAutoCaptioner) extraUploadFiles += " ./auto_caption_video.py";
+        if (p.EmitHavenSidecar) extraUploadFiles += $" ./{safeProject}.json";
+
+        string remoteAutoCap = p.EmitCloudAutoCaptioner
+            ? $"  if [ \"${{AUTO_CAPTION:-0}}\" = \"1\" ]; then pip install -q onnxruntime huggingface_hub && python3 auto_caption_video.py --dir ./videos --manifest ./metadata.jsonl --trigger '{p.TriggerWord}'; fi &&\n"
+            : string.Empty;
+
+        string sidecarCopy = p.EmitHavenSidecar
+            ? $"  cp -f ./{safeProject}.json ./output/{safeProject}/{safeProject}.json 2>/dev/null || true &&\n"
+            : string.Empty;
+
+        string provisionSh = $"""
+            #!/usr/bin/env bash
+            set -euo pipefail
+
+            # LoRA Forge Video LoRA Cloud TPU Provisioner ({spec.DisplayName})
+            PROJECT_ID="{p.GcpProjectId}"
+            ZONE="{p.GcpZone}"
+            TPU_NAME="lora-forge-{safeProject.ToLowerInvariant().Replace('_', '-')}"
+            ACCEL_TYPE="{p.TpuAcceleratorType}"
+            RUNTIME_VERSION="{runtimeVersion}"
+            GCS_PREFIX="{p.GcsBucketUri.TrimEnd('/')}/{safeProject}"
+
+            echo "[1/4] Syncing video dataset & TPU training scripts to $GCS_PREFIX..."
+            gcloud storage cp -r ./videos ./metadata.jsonl ./train_video_lora_tpu.py{extraUploadFiles} "$GCS_PREFIX/" --project="$PROJECT_ID"
+
+            echo "[2/4] Creating Cloud TPU VM ($ACCEL_TYPE / $RUNTIME_VERSION in $ZONE)..."
+            gcloud compute tpus tpu-vm create "$TPU_NAME" \
+              --project="$PROJECT_ID" \
+              --zone="$ZONE" \
+              --accelerator-type="$ACCEL_TYPE" \
+              --version="$RUNTIME_VERSION"{spotFlag}
+
+            echo "[3/4] Bootstrapping torch_xla + diffusers + decord on TPU VM..."
+            gcloud compute tpus tpu-vm ssh "$TPU_NAME" --project="$PROJECT_ID" --zone="$ZONE" --command="
+              mkdir -p ~/lora_video_job && cd ~/lora_video_job &&
+              gcloud storage cp -r '$GCS_PREFIX/*' . &&
+              pip install -q diffusers peft transformers accelerate safetensors pillow torchvision sentencepiece decord imageio[ffmpeg] &&
+            {remoteAutoCap}  PJRT_DEVICE=TPU python3 train_video_lora_tpu.py &&
+            {sidecarCopy}  gcloud storage cp -r ./output/* '$GCS_PREFIX/output/'
+            "
+
+            echo "[4/4] Done! Download ./output/{safeProject}/{safeProject}.safetensors + {safeProject}.json into Haven models/lora-models/."
+            echo "Delete TPU VM when finished: gcloud compute tpus tpu-vm delete $TPU_NAME --project=$PROJECT_ID --zone=$ZONE --quiet"
+            """;
+
+        string readme = $"""
+            LoRA Forge — Video LoRA Cloud TPU Execution Guide ({spec.DisplayName})
+            Project        : {safeProject}
+            Trigger Token  : {p.TriggerWord}
+            TPU Type       : {p.TpuAcceleratorType} ({tpuChips} chip(s), {p.GcpZone}, runtime {runtimeVersion}{(p.UseSpotTpu ? ", Spot" : "")})
+            Fixed Video    : {width}x{height} @ {fps} fps, {frames} frames (fixed tensor shape prevents XLA graph recompiles)
+            Total Steps    : {totalSteps:N0} (Eff. batch {p.BatchSize * p.GradientAccumulation * tpuChips} across {tpuChips} chip(s))
+
+            1. Export normalized video dataset using LoRA Forge Video Studio or `lora-forge video-prep` (./videos + ./metadata.jsonl).
+            2. Run: bash ./provision_tpu.sh  (or AUTO_CAPTION=1 bash ./provision_tpu.sh)
+            3. Copy {safeProject}.safetensors (Haven/sd.cpp native diffusion_model.* keys + .alpha) and {safeProject}.json into Haven Diffusion.
+            """;
+
+        return new Dictionary<string, string>
+        {
+            ["train_video_lora_tpu.py"] = tpuPy,
+            ["provision_tpu.sh"] = provisionSh,
+            ["README_RUN.txt"] = readme
+        };
+    }
+
+    private static string EmitVideoTpuScript(
+        TrainingProfile p,
+        ArchSpec spec,
+        string baseModel,
+        string safeProject,
+        int warmup,
+        int width,
+        int height,
+        int fps,
+        int frames)
+    {
+        bool isLtx = p.Architecture == BaseModelArch.Ltx2;
+        string modelImports = isLtx
+            ? "from diffusers import AutoencoderKLLTXVideo, LTXVideoTransformer3DModel\nfrom transformers import AutoTokenizer, AutoModel"
+            : "from diffusers import AutoencoderKLWan, WanTransformer3DModel\nfrom transformers import AutoTokenizer, UMT5EncoderModel";
+        string loadBlock = isLtx
+            ? """
+                tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, subfolder="tokenizer")
+                text_encoder = AutoModel.from_pretrained(MODEL_ID, subfolder="text_encoder", torch_dtype=torch.bfloat16).to(device).eval()
+                vae = AutoencoderKLLTXVideo.from_pretrained(MODEL_ID, subfolder="vae", torch_dtype=torch.bfloat16).to(device).eval()
+                transformer = LTXVideoTransformer3DModel.from_pretrained(MODEL_ID, subfolder="transformer", torch_dtype=torch.bfloat16)
+                target_modules = ["to_q", "to_k", "to_v", "to_out.0"]
+            """
+            : """
+                tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, subfolder="tokenizer")
+                text_encoder = UMT5EncoderModel.from_pretrained(MODEL_ID, subfolder="text_encoder", torch_dtype=torch.bfloat16).to(device).eval()
+                vae = AutoencoderKLWan.from_pretrained(MODEL_ID, subfolder="vae", torch_dtype=torch.bfloat16).to(device).eval()
+                transformer = WanTransformer3DModel.from_pretrained(MODEL_ID, subfolder="transformer", torch_dtype=torch.bfloat16)
+                target_modules = ["to_q", "to_k", "to_v", "to_out.0", "add_k_proj", "add_v_proj"]
+            """;
+
+        return $$"""
+            #!/usr/bin/env python3
+            '''
+            LoRA Forge — Multi-Chip Cloud TPU ({{p.TpuAcceleratorType}}) Fixed-Shape Video LoRA Trainer ({{spec.DisplayName}})
+            Uses diffusers + peft + torch_xla (xmp.spawn + MpDeviceLoader) in bf16 with fixed {{width}}x{{height}}x{{frames}} clips.
+            Exports Haven Diffusion / stable-diffusion.cpp-native .safetensors (diffusion_model.*.lora_down/up + .alpha).
+            '''
+            import json
+            import math
+            import os
+            from pathlib import Path
+
+            import numpy as np
+            import torch
+            import torch.nn.functional as F
+            import torch_xla.core.xla_model as xm
+            import torch_xla.distributed.parallel_loader as pl
+            import torch_xla.distributed.xla_multiprocessing as xmp
+            import torch_xla.runtime as xr
+            from decord import VideoReader, cpu
+            from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
+            from safetensors.torch import save_file
+            from torch.utils.data import DataLoader, Dataset
+            from torch.utils.data.distributed import DistributedSampler
+            {{modelImports}}
+
+            MODEL_ID = os.environ.get("BASE_MODEL_ID", "{{baseModel}}")
+            PROJECT_NAME = "{{safeProject}}"
+            TRIGGER_WORD = "{{p.TriggerWord}}"
+            DATA_ROOT = Path("./")
+            META_JSONL = Path("./metadata.jsonl")
+            OUT_DIR = Path(f"./output/{PROJECT_NAME}")
+            WIDTH = {{width}}
+            HEIGHT = {{height}}
+            NUM_FRAMES = {{frames}}
+            TARGET_FPS = {{fps}}
+            BATCH_SIZE = {{Math.Max(1, p.BatchSize)}}
+            GRAD_ACCUM = {{Math.Max(1, p.GradientAccumulation)}}
+            EPOCHS = {{p.Epochs}}
+            LR = {{p.UnetLearningRate.ToString("G", CultureInfo.InvariantCulture)}}
+            WARMUP_STEPS = {{warmup}}
+            LORA_RANK = {{p.NetworkDim}}
+            LORA_ALPHA = {{p.NetworkAlpha}}
+            SAVE_EVERY_N_EPOCHS = 2
+            MAX_TEXT_LEN = 256
+
+            {{SharedHavenLoraExportPython}}
+
+
+            class FixedVideoDataset(Dataset):
+                def __init__(self, root: Path, meta_file: Path, tokenizer):
+                    self.root = root
+                    self.tokenizer = tokenizer
+                    self.items = []
+                    for line in meta_file.read_text(encoding="utf-8").splitlines():
+                        if not line.strip():
+                            continue
+                        row = json.loads(line)
+                        vid = root / row["file_name"]
+                        if vid.exists():
+                            self.items.append((vid, row.get("text", TRIGGER_WORD)))
+
+                def __len__(self):
+                    return len(self.items)
+
+                def __getitem__(self, idx):
+                    vid_path, caption = self.items[idx]
+                    vr = VideoReader(str(vid_path), ctx=cpu(0), width=WIDTH, height=HEIGHT)
+                    total = len(vr)
+                    indices = np.linspace(0, max(0, total - 1), NUM_FRAMES, dtype=np.int64)
+                    frames = vr.get_batch(indices).asnumpy()  # (F, H, W, 3) uint8
+                    tensor = torch.from_numpy(frames).permute(3, 0, 1, 2).float() / 127.5 - 1.0  # (3, F, H, W)
+                    toks = self.tokenizer(
+                        caption,
+                        truncation=True,
+                        padding="max_length",
+                        max_length=MAX_TEXT_LEN,
+                        return_tensors="pt",
+                    )
+                    return tensor, toks.input_ids[0], toks.attention_mask[0]
+
+
+            def lr_lambda(step: int, total_steps: int) -> float:
+                if step < WARMUP_STEPS:
+                    return float(step + 1) / float(max(1, WARMUP_STEPS))
+                progress = float(step - WARMUP_STEPS) / float(max(1, total_steps - WARMUP_STEPS))
+                return max(0.05, 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
+
+
+            def build_metadata(global_step: int) -> dict:
+                return {
+                    "modelspec.title": PROJECT_NAME,
+                    "modelspec.architecture": "{{spec.ModelSpecArch}}",
+                    "modelspec.trigger_phrase": TRIGGER_WORD,
+                    "modelspec.resolution": f"{WIDTH}x{HEIGHT}x{NUM_FRAMES}@{TARGET_FPS}fps",
+                    "ss_output_name": PROJECT_NAME,
+                    "ss_sd_model_name": MODEL_ID,
+                    "ss_base_model_version": "{{spec.HavenBaseModel}}",
+                    "ss_network_dim": str(LORA_RANK),
+                    "ss_network_alpha": str(LORA_ALPHA),
+                    "ss_steps": str(global_step),
+                    "ss_optimizer": "AdamW (torch_xla)",
+                }
+
+
+            def train_worker(rank: int):
+                device = xm.xla_device()
+                world_size = xr.world_size()
+                ordinal = xr.global_ordinal()
+
+            {{loadBlock}}
+                lora_cfg = LoraConfig(
+                    r=LORA_RANK,
+                    lora_alpha=LORA_ALPHA,
+                    init_lora_weights="gaussian",
+                    target_modules=target_modules,
+                )
+                transformer = get_peft_model(transformer, lora_cfg).to(device)
+
+                ds = FixedVideoDataset(DATA_ROOT, META_JSONL, tokenizer)
+                if len(ds) == 0:
+                    raise RuntimeError(f"Empty video dataset in {META_JSONL}")
+                sampler = DistributedSampler(ds, num_replicas=world_size, rank=ordinal, shuffle=True)
+                eff_bs = min(BATCH_SIZE, max(1, len(ds) // max(1, world_size)))
+                loader = DataLoader(ds, batch_size=eff_bs, sampler=sampler, drop_last=len(ds) >= eff_bs * world_size)
+
+                total_opt_steps = max(1, math.ceil(len(loader) / GRAD_ACCUM) * EPOCHS)
+                optimizer = torch.optim.AdamW(transformer.parameters(), lr=LR, weight_decay=1e-2)
+                lr_sched = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda s: lr_lambda(s, total_opt_steps))
+
+                if xm.is_master_ordinal():
+                    OUT_DIR.mkdir(parents=True, exist_ok=True)
+                xm.rendezvous("init")
+
+                global_step = 0
+                last_loss = 0.0
+                optimizer.zero_grad()
+
+                for epoch in range(EPOCHS):
+                    sampler.set_epoch(epoch)
+                    para_loader = pl.MpDeviceLoader(loader, device)
+                    for step_idx, (videos, input_ids, attn_mask) in enumerate(para_loader, 1):
+                        bsz = videos.shape[0]
+                        videos = videos.to(dtype=torch.bfloat16)
+
+                        with torch.no_grad():
+                            latents = vae.encode(videos).latent_dist.sample()
+                            prompt_embeds = text_encoder(input_ids=input_ids, attention_mask=attn_mask)[0]
+
+                        noise = torch.randn_like(latents)
+                        sigmas = torch.sigmoid(torch.randn((bsz,), device=device, dtype=torch.float32)).to(torch.bfloat16)
+                        sigma_view = sigmas.view(bsz, *([1] * (latents.ndim - 1)))
+                        noisy = (1.0 - sigma_view) * latents + sigma_view * noise
+                        target = noise - latents
+                        timesteps = (sigmas.float() * 1000.0).to(torch.bfloat16)
+
+                        pred = transformer(
+                            hidden_states=noisy,
+                            timestep=timesteps,
+                            encoder_hidden_states=prompt_embeds,
+                            return_dict=False,
+                        )[0]
+
+                        loss = F.mse_loss(pred.float(), target.float(), reduction="mean") / GRAD_ACCUM
+                        loss.backward()
+                        last_loss = float(loss.item() * GRAD_ACCUM)
+
+                        if step_idx % GRAD_ACCUM == 0 or step_idx == len(loader):
+                            xm.optimizer_step(optimizer)
+                            lr_sched.step()
+                            optimizer.zero_grad()
+                            global_step += 1
+
+                    xm.master_print(f"Epoch {epoch + 1}/{EPOCHS} chips={world_size} step={global_step} loss={last_loss:.5f}")
+                    if SAVE_EVERY_N_EPOCHS > 0 and (epoch + 1) % SAVE_EVERY_N_EPOCHS == 0 and (epoch + 1) < EPOCHS:
+                        xm.rendezvous(f"ckpt_{epoch + 1}")
+                        if xm.is_master_ordinal():
+                            ckpt = OUT_DIR / f"{PROJECT_NAME}_e{epoch + 1:02d}.safetensors"
+                            export_haven_lora_safetensors(transformer, ckpt, "diffusion_model", LORA_ALPHA, torch.bfloat16, build_metadata(global_step))
+                            xm.master_print(f"Saved epoch checkpoint: {ckpt}")
+
+                xm.rendezvous("final_save")
+                if xm.is_master_ordinal():
+                    final_path = OUT_DIR / f"{PROJECT_NAME}.safetensors"
+                    export_haven_lora_safetensors(transformer, final_path, "diffusion_model", LORA_ALPHA, torch.bfloat16, build_metadata(global_step))
+                    xm.master_print(f"Saved Haven-ready Video SafeTensors LoRA to {final_path}")
 
 
             if __name__ == "__main__":

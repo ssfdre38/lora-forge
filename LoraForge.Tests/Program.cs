@@ -45,6 +45,8 @@ public static class TestRunner
             Test("PersistentIndexCacheHitsAndIncrementalUpdates", () => TestPersistentIndexCache(tempRoot));
             Test("AutoCaptionerSkipsExactAndNearDuplicates", () => TestAutoCaptionerSkipsDuplicatesAsync(tempRoot).GetAwaiter().GetResult());
             Test("Wd14TaggerModelResolutionFormattingAndProtocol", () => TestWd14TaggerHelpers(tempRoot));
+            Test("VideoDatasetScanPrepAndKeyframeConsensus", () => TestVideoDatasetEngineAsync(tempRoot).GetAwaiter().GetResult());
+            Test("VideoConfigEmittersAndSafeTensorsWanLtx", () => TestVideoEmittersAndSafeTensors(tempRoot));
         }
         finally
         {
@@ -1051,6 +1053,109 @@ public static class TestRunner
         Assert(loaded.AutoCaption.Wd14ModelId == "SmilingWolf/wd-vit-tagger-v3", "Project Wd14ModelId roundtrip failed");
         Assert(Math.Abs(loaded.AutoCaption.Wd14Threshold - 0.30) < 0.0001 && loaded.AutoCaption.Wd14IncludeRating,
             "Project WD14 threshold/rating roundtrip failed");
+    }
+
+    private static async Task TestVideoDatasetEngineAsync(string root)
+    {
+        // 1. Frame rate rational parser & keyframe consensus merger.
+        Assert(Math.Abs(VideoDatasetEngine.ParseFrameRate("30000/1001") - 29.97002997) < 0.001, "NTSC frame rate parse failed");
+        Assert(Math.Abs(VideoDatasetEngine.ParseFrameRate("16/1") - 16.0) < 0.001, "Integer rational fps parse failed");
+
+        string merged = VideoDatasetEngine.MergeKeyframeCaptions(
+            [
+                "1girl, long hair, standing, outdoor",
+                "1girl, long hair, running, dynamic pose",
+                "1girl, long hair, smile, outdoor"
+            ],
+            "motion_tok",
+            maxTags: 10);
+        Assert(merged.StartsWith("motion_tok, 1girl, long hair", StringComparison.Ordinal),
+            $"Expected trigger + 3-vote consensus tags first, got: {merged}");
+        Assert(merged.Contains("outdoor") && merged.Contains("dynamic pose"),
+            $"Expected secondary tags retained, got: {merged}");
+
+        // 2. Header-only video scan + duplicate detection + dry-run/non-transcode staging (works without ffprobe/ffmpeg in CI).
+        string vSrc = Path.Combine(root, "vid_src");
+        string vDst = Path.Combine(root, "vid_dst");
+        Directory.CreateDirectory(vSrc);
+
+        byte[] gifPayload = "GIF89a\x00\x02\x00\x02\x80\x00\x00\x00\x00\x00\xFF\xFF\xFF\x2C\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3B"u8.ToArray(); // 512x512 GIF
+        File.WriteAllBytes(Path.Combine(vSrc, "clip_01.gif"), gifPayload);
+        File.WriteAllText(Path.Combine(vSrc, "clip_01.txt"), "1girl, dancing, cinematic lighting");
+        File.WriteAllBytes(Path.Combine(vSrc, "clip_02_dup.gif"), gifPayload);
+        File.WriteAllBytes(Path.Combine(vSrc, "clip_03_static_ignored.png"), MakeFakePng(512, 512, 3));
+
+        var report = await VideoDatasetEngine.ScanAsync(vSrc, new VideoScanOptions
+        {
+            MinShortSide = 320,
+            UseFfprobe = false,
+            ComputeContentHashes = true
+        });
+        Assert(report.TotalClips == 2, $"Expected 2 video/GIF clips (static PNG ignored), got {report.TotalClips}");
+        Assert(report.CleanClipCount == 1, $"Expected 1 clean clip, got {report.CleanClipCount}");
+        Assert(report.DuplicateCount == 1, $"Expected 1 duplicate clip, got {report.DuplicateCount}");
+        Assert(report.ClipsWithCaptions == 1, $"Expected 1 captioned clip, got {report.ClipsWithCaptions}");
+
+        var prep = await VideoDatasetEngine.PrepareAsync(report, new VideoPrepOptions
+        {
+            SourceDirectory = vSrc,
+            OutputDirectory = vDst,
+            TriggerWord = "motion_tok",
+            TargetWidth = 832,
+            TargetHeight = 480,
+            TargetFps = 16,
+            TargetFrameCount = 49,
+            TranscodeWithFfmpeg = false
+        });
+        Assert(prep.ExportedClips == 1 && prep.SkippedClips == 1, $"Unexpected prep counts: exp={prep.ExportedClips}, skip={prep.SkippedClips}");
+        Assert(File.Exists(prep.ManifestPath) && File.Exists(prep.MusubiTomlPath), "Missing video metadata.jsonl or dataset_video.toml");
+        string capWritten = File.ReadAllText(Path.Combine(prep.OutputVideoDirectory, "000001_clip_01.txt"));
+        Assert(capWritten.StartsWith("motion_tok, 1girl, dancing", StringComparison.Ordinal), $"Video caption trigger mismatch: {capWritten}");
+    }
+
+    private static void TestVideoEmittersAndSafeTensors(string root)
+    {
+        // 1. Wan 2.1 CUDA (musubi-tuner) + Wan 2.2 TPU + LTX-2 CUDA/TPU emitters.
+        var wanCuda = TrainingConfigEmitter.BuildPlan(
+            TrainingConfigEmitter.CreateDefaultProfile(BaseModelArch.Wan21, ComputeTarget.CudaSdScripts, "wan_vid", "wan_tok"));
+        Assert(wanCuda.EmittedFiles.ContainsKey("dataset_video.toml"), "Wan CUDA missing dataset_video.toml");
+        Assert(wanCuda.EmittedFiles.ContainsKey("train_video_lora.sh"), "Wan CUDA missing train_video_lora.sh");
+        Assert(wanCuda.EmittedFiles.ContainsKey("auto_caption_video.py"), "Wan CUDA missing auto_caption_video.py");
+        Assert(wanCuda.EmittedFiles["train_video_lora.sh"].Contains("networks.lora_wan"), "Wan CUDA must target networks.lora_wan");
+        Assert(wanCuda.EmittedFiles["wan_vid.json"].Contains("Wan 2.1"), "Wan sidecar missing Wan 2.1 baseModel");
+
+        var ltxTpu = TrainingConfigEmitter.BuildPlan(
+            TrainingConfigEmitter.CreateDefaultProfile(BaseModelArch.Ltx2, ComputeTarget.CloudTpuXla, "ltx_vid", "ltx_tok") with
+            {
+                TpuAcceleratorType = "v6e-4",
+                VideoFps = 24,
+                VideoFrameCount = 49
+            });
+        Assert(ltxTpu.EmittedFiles.ContainsKey("train_video_lora_tpu.py"), "LTX TPU missing train_video_lora_tpu.py");
+        Assert(ltxTpu.EmittedFiles["train_video_lora_tpu.py"].Contains("LTXVideoTransformer3DModel"), "LTX TPU must use LTXVideoTransformer3DModel");
+        Assert(ltxTpu.EmittedFiles["train_video_lora_tpu.py"].Contains("export_haven_lora_safetensors"), "LTX TPU must export Haven-native SafeTensors");
+        Assert(ltxTpu.EmittedFiles["ltx_vid.json"].Contains("LTX-2"), "LTX sidecar missing LTX-2 baseModel");
+
+        // 2. SafeTensors inspector & converter support for Wan PEFT adapters -> diffusion_model.*.lora_down/up + .alpha.
+        string wanIn = Path.Combine(root, "peft_wan.safetensors");
+        string wanOut = Path.Combine(root, "haven_wan.safetensors");
+        string wanHdr = """{"__metadata__":{"modelspec.architecture":"wan-2.1-t2v","ss_network_dim":"16","ss_network_alpha":"16"},"base_model.model.blocks.0.self_attn.q.lora_A.weight":{"dtype":"F16","shape":[16,1536],"data_offsets":[0,64]},"base_model.model.blocks.0.self_attn.q.lora_B.weight":{"dtype":"F16","shape":[1536,16],"data_offsets":[64,128]}}""";
+        WriteMockSafeTensors(wanIn, wanHdr, 128);
+
+        var inspectedWan = SafeTensorsInspector.Inspect(wanIn);
+        Assert(inspectedWan.DetectedArchitecture == "wan21", $"Expected wan21 arch, got '{inspectedWan.DetectedArchitecture}'");
+
+        var conv = SafeTensorsConverter.ConvertToHaven(new SafeTensorsConversionOptions
+        {
+            InputPath = wanIn,
+            OutputPath = wanOut,
+            TriggerWord = "wan_tok",
+            WriteHavenSidecar = true
+        });
+        Assert(conv.TargetArchitecture == "wan21" && conv.InjectedAlphaScalars == 1, $"Unexpected Wan conversion result: arch={conv.TargetArchitecture}, alpha={conv.InjectedAlphaScalars}");
+        var afterWan = SafeTensorsInspector.Inspect(wanOut);
+        Assert(afterWan.CompatibilityWarnings.Count == 0 && afterWan.DetectedArchitecture == "wan21",
+            $"Converted Wan LoRA still had warnings: {string.Join("; ", afterWan.CompatibilityWarnings)}");
     }
 
     private static void WriteGradientBmp(string path, int w, int h, bool invert)

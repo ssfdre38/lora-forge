@@ -52,6 +52,8 @@ public static class SafeTensorsInspector
         int? inferredRank = null;
         string? keyArch = null;
         bool sawFluxBlocks = false;
+        bool sawWanBlocks = false;
+        bool sawLtxBlocks = false;
         bool sawTe2 = false;
         bool sawRawPeftPrefix = false;
         bool sawAlphaScalar = false;
@@ -83,18 +85,24 @@ public static class SafeTensorsInspector
             {
                 sawAlphaScalar = true;
             }
+            if (name.Contains("lora_wan", StringComparison.OrdinalIgnoreCase) ||
+                (name.Contains("blocks.", StringComparison.OrdinalIgnoreCase) &&
+                 (name.Contains(".self_attn.", StringComparison.OrdinalIgnoreCase) || name.Contains(".cross_attn.", StringComparison.OrdinalIgnoreCase))))
+            {
+                sawWanBlocks = true;
+            }
+            if (name.Contains("lora_ltx", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("video_embeddings_connector", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("audio_embeddings_connector", StringComparison.OrdinalIgnoreCase))
+            {
+                sawLtxBlocks = true;
+            }
             if (name.Contains("double_blocks", StringComparison.OrdinalIgnoreCase) ||
                 name.Contains("single_blocks", StringComparison.OrdinalIgnoreCase) ||
-                name.Contains("transformer_blocks", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("single_transformer_blocks", StringComparison.OrdinalIgnoreCase) ||
                 name.Contains("lora_flux", StringComparison.OrdinalIgnoreCase))
             {
-                if (name.Contains("double_blocks", StringComparison.OrdinalIgnoreCase) ||
-                    name.Contains("single_blocks", StringComparison.OrdinalIgnoreCase) ||
-                    name.Contains("single_transformer_blocks", StringComparison.OrdinalIgnoreCase) ||
-                    name.Contains("lora_flux", StringComparison.OrdinalIgnoreCase))
-                {
-                    sawFluxBlocks = true;
-                }
+                sawFluxBlocks = true;
             }
             if (name.Contains("lora_te2", StringComparison.OrdinalIgnoreCase) ||
                 name.Contains("text_encoder_2", StringComparison.OrdinalIgnoreCase) ||
@@ -138,7 +146,9 @@ public static class SafeTensorsInspector
             }
         }
 
-        if (sawFluxBlocks) keyArch = "flux";
+        if (sawLtxBlocks) keyArch = "ltx2";
+        else if (sawWanBlocks) keyArch = "wan21";
+        else if (sawFluxBlocks) keyArch = "flux";
         else if (sawTe2 || maxCrossAttnInDim == 2048) keyArch = "sdxl";
         else if (maxCrossAttnInDim == 1024) keyArch = "sd2";
         else if (maxCrossAttnInDim == 768) keyArch = "sd15";
@@ -276,6 +286,9 @@ public static class SafeTensorsInspector
 
     private static string ToHavenBaseModelLabel(string? arch) => (arch ?? string.Empty).ToLowerInvariant() switch
     {
+        "wan22" => "Wan 2.2",
+        "wan21" or "wan" => "Wan 2.1",
+        "ltx2" or "ltx" => "LTX-2",
         "flux" or "flux1" => "Flux.1 D",
         "pony" or "ponyxl" => "Pony",
         "sdxl" => "SDXL 1.0",
@@ -289,6 +302,9 @@ public static class SafeTensorsInspector
         {
             if (string.IsNullOrWhiteSpace(raw)) continue;
             string low = raw.ToLowerInvariant();
+            if (low.Contains("wan-2.2") || low.Contains("wan2.2") || low.Contains("wan 2.2") || low.Contains("wan22")) return "wan22";
+            if (low.Contains("wan-2.1") || low.Contains("wan2.1") || low.Contains("wan 2.1") || low.Contains("wan21") || low.Contains("wan_")) return "wan21";
+            if (low.Contains("ltx-2") || low.Contains("ltx2") || low.Contains("ltx 2")) return "ltx2";
             if (low.Contains("flux")) return "flux";
             if (low.Contains("pony")) return "pony";
             if (low.Contains("sdxl") || low.Contains("xl-v1") || low.Contains("xl_base") || low.Contains("xl-base")) return "sdxl";

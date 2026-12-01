@@ -12,6 +12,7 @@ LoRA Forge eliminates fragile local Python web UIs and manual folder-prep hacks 
 - **Caption Tag Analytics & Bulk Hygiene (`CaptionCurator`)**: Computes dataset-wide tag coverage histograms, flags common scraping noise tags (`watermark`, `signature`, `twitter username`, `lowres`, etc.), and runs dry-run/apply bulk trigger prepend, tag stripping, find/replace, deduplication, underscore cleanup, and automatic `metadata.jsonl` synchronization.
 - **Local WD14 Tagger v3 (ONNX), VLM & Cloud Auto-Captioning**: Built-in **Local WD14 Tagger v3** (`SmilingWolf/wd-swinv2-tagger-v3`, `vit`, `convnext`, `eva02-large`) running via an isolated private ONNX Runtime venv for fast CPU/GPU Danbooru body, anatomy, pose, clothing, and character tagging with zero VLM refusals; resumable Ollama (`/api/generate`) and OpenAI-compatible Vision LLM (`/v1/chat/completions`) support with refusal guard, non-destructive 1-image preview, per-request system override, and `.loraforge-index.json` duplicate skipping; plus cloud-side `auto_caption.py` (WD14 / Florence-2) emitted inside CUDA/TPU job bundles.
 - **Multi-Chip Cloud TPU & CUDA Emitters (Haven-Native Export)**: Generates validated `sd-scripts` runners (including split-weight FLUX.1 `networks.lora_flux` + `--sdpa`) and multi-chip `xmp.spawn` + `MpDeviceLoader` `bf16` `torch_xla` scripts for SD 1.5, SDXL/Pony XL (dual CLIP + `added_cond_kwargs`), and FLUX.1 (DiT + T5 + rectified flow) that export **Haven Diffusion / `stable-diffusion.cpp`-native** `unet.*`/`transformer.*` `.lora_down`/`.lora_up`/`.alpha` `.safetensors` checkpoints with periodic epoch saving.
+- **Video LoRA Studio (Wan 2.1 / Wan 2.2 / LTX-2.x)**: Dedicated video clip auditor (`MP4`, `WebM`, `MOV`, `MKV`, `GIF`, `APNG`, animated `WebP` via `ffprobe` + binary fallback), `ffmpeg` H.264/FPS/frame-count staging (`videos/` + `metadata.jsonl` + `musubi-tuner` `dataset_video.toml`), multi-keyframe WD14 consensus & VLM video auto-captioning, CUDA `musubi-tuner` + multi-chip Cloud TPU `torch_xla` emitters, and Wan/LTX SafeTensors inspection & PEFT→Haven conversion.
 - **SafeTensors Audit, PEFT→Haven Converter & Live Haven Bridge**: Reads LoRA rank, alpha, recommended weight, tensor-key architecture, triggers, and top tags; flags raw PEFT `base_model.model.*` compatibility issues and fixes them in milliseconds via streaming zero-RAM binary conversion (`lora-forge convert`); supports `.loraforge.json` project profiles, one-click Haven `.json` sidecar deployment, and live `sd-server` `/api/telemetry` probing + smoke-test rendering.
 
 ## Quick Start
@@ -35,6 +36,10 @@ dotnet run -- caption /path/to/staged --trigger my_style                        
 dotnet run -- caption --list-models --endpoint http://127.0.0.1:11434            # inspect detected Ollama vision models
 dotnet run -- tags /path/to/staged --strip-noise --prepend my_style --spaces
 dotnet run -- emit /path/to/job --arch sdxl --backend tpu --tpu-type v6e-4 --name my_lora
+dotnet run -- video-scan /path/to/clips --min-side 320
+dotnet run -- video-caption /path/to/clips --engine wd14 --keyframes 3 --trigger motion_tok
+dotnet run -- video-prep /path/to/clips /path/to/video_staged --width 832 --height 480 --fps 16 --frames 49
+dotnet run -- emit /path/to/video_job --arch wan21 --backend cuda --fps 16 --frames 49 --name my_wan_lora
 dotnet run -- inspect /path/to/adapter.safetensors --write-sidecar
 dotnet run -- convert /path/to/peft_lora.safetensors /path/to/haven_lora.safetensors --alpha 16 --trigger my_style
 dotnet run -- haven-check --url http://127.0.0.1:1234

@@ -15,6 +15,7 @@ public partial class MainWindow : Window
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private DatasetAuditReport? _lastReport;
+    private VideoAuditReport? _lastVideoReport;
     private SafeTensorsInspection? _lastInspection;
     private TagAnalyticsReport? _lastTagReport;
     private IReadOnlyDictionary<string, string> _lastEmittedFiles = new Dictionary<string, string>();
@@ -84,6 +85,7 @@ public partial class MainWindow : Window
         ViewTags.Visibility = NavTags.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         ViewEmit.Visibility = NavEmit.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         ViewInspect.Visibility = NavInspect.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        ViewVideo.Visibility = NavVideo.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void Window_Drop(object sender, DragEventArgs e)
@@ -856,6 +858,11 @@ public partial class MainWindow : Window
         var defaults = TrainingConfigEmitter.CreateDefaultProfile(arch, GetSelectedBackend());
         EmitResBox.Text = defaults.Resolution.ToString();
         EmitRankBox.Text = defaults.NetworkDim.ToString();
+        EmitBatchBox.Text = defaults.BatchSize.ToString();
+        EmitGradAccumBox.Text = defaults.GradientAccumulation.ToString();
+        EmitVideoFpsBox.Text = defaults.VideoFps.ToString();
+        EmitVideoFramesBox.Text = defaults.VideoFrameCount.ToString();
+        EmitVideoParamsPanel.Visibility = TrainingConfigEmitter.IsVideoArchitecture(arch) ? Visibility.Visible : Visibility.Collapsed;
         RefreshEmitPreview();
     }
 
@@ -887,6 +894,9 @@ public partial class MainWindow : Window
         0 => BaseModelArch.Sd15,
         2 => BaseModelArch.PonyXl,
         3 => BaseModelArch.Flux1,
+        4 => BaseModelArch.Wan21,
+        5 => BaseModelArch.Wan22,
+        6 => BaseModelArch.Ltx2,
         _ => BaseModelArch.Sdxl
     };
 
@@ -912,6 +922,8 @@ public partial class MainWindow : Window
             BatchSize = int.TryParse(EmitBatchBox.Text, out int bs) ? Math.Max(1, bs) : 4,
             GradientAccumulation = int.TryParse(EmitGradAccumBox.Text, out int ga) ? Math.Max(1, ga) : 1,
             Resolution = int.TryParse(EmitResBox.Text, out int res) ? Math.Clamp(res, 256, 2048) : defaults.Resolution,
+            VideoFps = int.TryParse(EmitVideoFpsBox.Text, out int vfps) ? Math.Clamp(vfps, 8, 60) : defaults.VideoFps,
+            VideoFrameCount = int.TryParse(EmitVideoFramesBox.Text, out int vfr) ? Math.Clamp(vfr, 17, 161) : defaults.VideoFrameCount,
             NetworkDim = int.TryParse(EmitRankBox.Text, out int rk) ? Math.Max(4, rk) : defaults.NetworkDim,
             NetworkAlpha = int.TryParse(EmitAlphaBox.Text, out int al) ? Math.Max(1, al) : defaults.NetworkAlpha,
             UnetLearningRate = double.TryParse(EmitLrBox.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double lr) && lr > 0 ? lr : defaults.UnetLearningRate,
@@ -1221,6 +1233,8 @@ public partial class MainWindow : Window
                 BatchSize = int.TryParse(EmitBatchBox.Text, out int bs) ? Math.Max(1, bs) : 4,
                 GradientAccumulation = int.TryParse(EmitGradAccumBox.Text, out int ga) ? Math.Max(1, ga) : 1,
                 Resolution = int.TryParse(EmitResBox.Text, out int r) ? Math.Clamp(r, 256, 2048) : defaults.Resolution,
+                VideoFps = int.TryParse(EmitVideoFpsBox.Text, out int vf) ? Math.Clamp(vf, 8, 60) : defaults.VideoFps,
+                VideoFrameCount = int.TryParse(EmitVideoFramesBox.Text, out int vfc) ? Math.Clamp(vfc, 17, 161) : defaults.VideoFrameCount,
                 NetworkDim = int.TryParse(EmitRankBox.Text, out int rk) ? Math.Max(4, rk) : defaults.NetworkDim,
                 NetworkAlpha = int.TryParse(EmitAlphaBox.Text, out int al) ? Math.Max(1, al) : defaults.NetworkAlpha,
                 UnetLearningRate = double.TryParse(EmitLrBox.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double lr) && lr > 0 ? lr : defaults.UnetLearningRate,
@@ -1307,8 +1321,14 @@ public partial class MainWindow : Window
                 BaseModelArch.Sd15 => 0,
                 BaseModelArch.PonyXl => 2,
                 BaseModelArch.Flux1 => 3,
+                BaseModelArch.Wan21 => 4,
+                BaseModelArch.Wan22 => 5,
+                BaseModelArch.Ltx2 => 6,
                 _ => 1
             };
+            EmitVideoFpsBox.Text = proj.Training.VideoFps.ToString();
+            EmitVideoFramesBox.Text = proj.Training.VideoFrameCount.ToString();
+            EmitVideoParamsPanel.Visibility = TrainingConfigEmitter.IsVideoArchitecture(proj.Training.Architecture) ? Visibility.Visible : Visibility.Collapsed;
             EmitBackendBox.SelectedIndex = proj.Training.Backend == ComputeTarget.CloudTpuXla ? 1 : 0;
             EmitBaseModelBox.Text = proj.Training.BaseModelId;
             EmitImagesBox.Text = proj.Training.ImageCount.ToString();
@@ -1512,6 +1532,244 @@ public partial class MainWindow : Window
         finally
         {
             HavenSmokeBtn.IsEnabled = true;
+        }
+    }
+
+    // ==================== VIDEO LORA STUDIO (WAN 2.1 / WAN 2.2 / LTX-2) ====================
+
+    public sealed record VideoGridRow(
+        string RelativePath,
+        string Codec,
+        string DimsDisplay,
+        string FpsDisplay,
+        string DurDisplay,
+        bool HasCaption,
+        VideoExclusionFlags Flags);
+
+    private void BrowseVidSrc_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "Select Directory Containing Video / GIF Clips" };
+        if (dlg.ShowDialog() == true)
+        {
+            VidSrcDirBox.Text = dlg.FolderName;
+            if (string.IsNullOrWhiteSpace(VidOutDirBox.Text))
+            {
+                VidOutDirBox.Text = Path.Combine(dlg.FolderName, "_lora_forge_video_staged");
+            }
+        }
+    }
+
+    private void BrowseVidOut_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "Select Output Directory for Staged Video Dataset" };
+        if (dlg.ShowDialog() == true) VidOutDirBox.Text = dlg.FolderName;
+    }
+
+    private async void ScanVideos_Click(object sender, RoutedEventArgs e)
+    {
+        string dir = !string.IsNullOrWhiteSpace(VidSrcDirBox.Text) ? VidSrcDirBox.Text.Trim() : ScanDirBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+        {
+            VidSummaryLbl.Text = "Select an existing folder containing MP4/WebM/GIF/APNG clips first.";
+            return;
+        }
+
+        VidSrcDirBox.Text = dir;
+        if (string.IsNullOrWhiteSpace(VidOutDirBox.Text))
+        {
+            VidOutDirBox.Text = Path.Combine(dir, "_lora_forge_video_staged");
+        }
+
+        _activeCts?.Cancel();
+        _activeCts = new CancellationTokenSource();
+        var ct = _activeCts.Token;
+
+        ScanVideosBtn.IsEnabled = false;
+        VidCancelBtn.IsEnabled = true;
+        VidSummaryLbl.Text = "Scanning video & animated clips...";
+        StatusText.Text = $"Scanning video clips in {dir}...";
+
+        var progress = new Progress<(int Done, int Total, string File)>(p =>
+            StatusText.Text = $"Probing clips {p.Done:N0} / {p.Total:N0}: {p.File}");
+
+        try
+        {
+            var report = await Task.Run(() => VideoDatasetEngine.ScanAsync(dir, new VideoScanOptions(), progress, ct), ct);
+            _lastVideoReport = report;
+
+            VideoGrid.ItemsSource = report.Entries.Select(c => new VideoGridRow(
+                c.RelativePath,
+                string.IsNullOrWhiteSpace(c.Codec) ? c.Format.ToString().ToLowerInvariant() : c.Codec,
+                c.Width > 0 ? $"{c.Width}x{c.Height}" : "—",
+                c.Fps > 0 ? $"{c.Fps:0.#}" : "—",
+                c.DurationSeconds > 0 ? $"{c.DurationSeconds:0.0}s" : "—",
+                c.HasCaption,
+                c.Flags)).ToList();
+
+            string ffmpegState = VideoDatasetEngine.IsFfmpegAvailable() ? "ffmpeg: OK" : "ffmpeg: missing";
+            VidSummaryLbl.Text = $"{report.TotalClips:N0} clips ({report.CleanClipCount:N0} clean, {report.ClipsWithCaptions:N0} captioned, {report.DuplicateCount:N0} dupes, {report.TotalDurationSeconds / 60.0:0.1} min total) | {(report.UsedFfprobe ? "ffprobe: OK" : "header-only")} | {ffmpegState}";
+            StatusText.Text = $"Video audit complete: {report.CleanClipCount:N0} clean clips out of {report.TotalClips:N0}.";
+        }
+        catch (OperationCanceledException)
+        {
+            VidSummaryLbl.Text = "Video scan cancelled.";
+        }
+        catch (Exception ex)
+        {
+            VidSummaryLbl.Text = $"Video scan error: {ex.Message}";
+        }
+        finally
+        {
+            ScanVideosBtn.IsEnabled = true;
+            VidCancelBtn.IsEnabled = false;
+        }
+    }
+
+    private async void CaptionVideos_Click(object sender, RoutedEventArgs e)
+    {
+        string dir = !string.IsNullOrWhiteSpace(VidSrcDirBox.Text) ? VidSrcDirBox.Text.Trim() : ScanDirBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+        {
+            VidLogBox.Text = "Select a valid video directory first.";
+            return;
+        }
+
+        _activeCts?.Cancel();
+        _activeCts = new CancellationTokenSource();
+        var ct = _activeCts.Token;
+
+        VidCaptionBtn.IsEnabled = false;
+        VidDryRunBtn.IsEnabled = false;
+        VidStageBtn.IsEnabled = false;
+        VidCancelBtn.IsEnabled = true;
+
+        var opts = new VideoCaptionOptions
+        {
+            DatasetDirectory = dir,
+            Engine = VidCapEngineBox.SelectedIndex == 0 ? CaptionEngine.Wd14Onnx : CaptionEngine.VisionLlm,
+            TriggerWord = VidTriggerBox.Text.Trim(),
+            KeyframesPerClip = int.TryParse(VidKeyframesBox.Text, out int kf) ? Math.Clamp(kf, 1, 5) : 3,
+            Wd14ModelId = (CapWd14ModelBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? Wd14Tagger.DefaultModelId,
+            Wd14Threshold = double.TryParse(CapWd14ThresholdBox.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double th) ? Math.Clamp(th, 0.05, 0.99) : 0.35,
+            EndpointUrl = CapEndpointBox.Text.Trim(),
+            ModelName = CapModelBox.Text.Trim(),
+            ApiKey = CapApiKeyBox.Text.Trim(),
+            OverwriteExisting = VidOverwriteCapCheck.IsChecked == true,
+            MaxClips = int.TryParse(VidMaxClipsBox.Text, out int mc) ? Math.Max(0, mc) : 0
+        };
+
+        VidLogBox.Text = $"[VIDEO KEYFRAME AUTO-CAPTION STARTED]\nDirectory : {dir}\nEngine    : {opts.Engine} | Keyframes/Clip={opts.KeyframesPerClip} | Trigger='{opts.TriggerWord}'\n";
+
+        var progress = new Progress<(int Done, int Total, string File)>(p =>
+        {
+            StatusText.Text = p.Total > 0 ? $"Captioning clips {p.Done:N0} / {p.Total:N0}: {p.File}" : p.File;
+            VidLogBox.AppendText(p.Total > 0 ? $"  [{p.Done}/{p.Total}] {p.File}\n" : $"  {p.File}\n");
+            VidLogBox.ScrollToEnd();
+        });
+
+        try
+        {
+            var summary = await Task.Run(() => VideoDatasetEngine.CaptionVideosAsync(opts, progress, ct), ct);
+            VidLogBox.AppendText($"\nDone ({summary.ResolvedModelName}): {summary.CaptionedCount:N0} captioned, {summary.SkippedExistingCount:N0} existing, {summary.SkippedDuplicateCount:N0} dupes skipped, {summary.FailedCount:N0} failed.\n");
+            foreach (string err in summary.Errors.Take(10)) VidLogBox.AppendText($"  ERR: {err}\n");
+            StatusText.Text = $"Video captioning complete: {summary.CaptionedCount:N0} clip captions written.";
+        }
+        catch (OperationCanceledException)
+        {
+            VidLogBox.AppendText("\n[Cancelled]\n");
+        }
+        catch (Exception ex)
+        {
+            VidLogBox.AppendText($"\n[Error] {ex.Message}\n");
+        }
+        finally
+        {
+            VidCaptionBtn.IsEnabled = true;
+            VidDryRunBtn.IsEnabled = true;
+            VidStageBtn.IsEnabled = true;
+            VidCancelBtn.IsEnabled = false;
+        }
+    }
+
+    private async void DryRunVideoPrep_Click(object sender, RoutedEventArgs e) => await RunVideoPrepAsync(dryRun: true);
+    private async void StageVideoDataset_Click(object sender, RoutedEventArgs e) => await RunVideoPrepAsync(dryRun: false);
+
+    private async Task RunVideoPrepAsync(bool dryRun)
+    {
+        if (_lastVideoReport is null)
+        {
+            VidLogBox.Text = "Scan a folder of video/GIF clips first.";
+            return;
+        }
+
+        string outDir = string.IsNullOrWhiteSpace(VidOutDirBox.Text)
+            ? Path.Combine(_lastVideoReport.RootDirectory, "_lora_forge_video_staged")
+            : VidOutDirBox.Text.Trim();
+
+        _activeCts?.Cancel();
+        _activeCts = new CancellationTokenSource();
+        var ct = _activeCts.Token;
+
+        VidCaptionBtn.IsEnabled = false;
+        VidDryRunBtn.IsEnabled = false;
+        VidStageBtn.IsEnabled = false;
+        VidCancelBtn.IsEnabled = true;
+
+        var opts = new VideoPrepOptions
+        {
+            SourceDirectory = _lastVideoReport.RootDirectory,
+            OutputDirectory = outDir,
+            TriggerWord = VidTriggerBox.Text.Trim(),
+            TargetWidth = int.TryParse(VidWidthBox.Text, out int w) ? Math.Clamp(w, 128, 1920) : 832,
+            TargetHeight = int.TryParse(VidHeightBox.Text, out int h) ? Math.Clamp(h, 128, 1920) : 480,
+            TargetFps = int.TryParse(VidFpsBox.Text, out int fps) ? Math.Clamp(fps, 8, 60) : 16,
+            TargetFrameCount = int.TryParse(VidFramesBox.Text, out int fr) ? Math.Clamp(fr, 9, 257) : 49,
+            TranscodeWithFfmpeg = VidTranscodeCheck.IsChecked == true,
+            StripAudio = VidStripAudioCheck.IsChecked == true,
+            DryRun = dryRun
+        };
+
+        VidLogBox.Text = $"{(dryRun ? "[VIDEO PREP DRY-RUN]" : "[STAGING VIDEO DATASET]")}\nTarget: {opts.TargetWidth}x{opts.TargetHeight} @ {opts.TargetFps}fps ({opts.TargetFrameCount} frames)\n";
+        var progress = new Progress<(int Done, int Total, string File)>(p =>
+        {
+            StatusText.Text = $"Staging video clips {p.Done:N0} / {p.Total:N0}: {p.File}";
+            if (p.Done <= 30 || p.Done % 25 == 0 || p.Done == p.Total)
+            {
+                VidLogBox.AppendText($"  [{p.Done}/{p.Total}] {p.File}\n");
+                VidLogBox.ScrollToEnd();
+            }
+        });
+
+        try
+        {
+            var summary = await Task.Run(() => VideoDatasetEngine.PrepareAsync(_lastVideoReport, opts, progress, ct), ct);
+            VidLogBox.AppendText($"""
+
+                {(summary.DryRun ? "[DRY-RUN SUMMARY]" : "[VIDEO DATASET STAGED]")}
+                Output Videos : {summary.OutputVideoDirectory}
+                Exported      : {summary.ExportedClips:N0} (Transcoded: {summary.TranscodedClips:N0}, Hardlinked: {summary.HardlinkedClips:N0}, Copied: {summary.CopiedClips:N0})
+                Captions      : {summary.CaptionsPreserved:N0} preserved, {summary.CaptionsWritten:N0} synthesized
+                Skipped/Fail  : {summary.SkippedClips:N0} skipped, {summary.FailedClips:N0} failed
+                Manifest      : {summary.ManifestPath}
+                Musubi TOML   : {summary.MusubiTomlPath}
+                """);
+            foreach (string err in summary.Errors.Take(10)) VidLogBox.AppendText($"\n  ERR: {err}");
+            StatusText.Text = $"Video staging complete: {summary.ExportedClips:N0} clips ready for Wan/LTX training.";
+        }
+        catch (OperationCanceledException)
+        {
+            VidLogBox.AppendText("\n[Cancelled]\n");
+        }
+        catch (Exception ex)
+        {
+            VidLogBox.AppendText($"\n[Error] {ex.Message}\n");
+        }
+        finally
+        {
+            VidCaptionBtn.IsEnabled = true;
+            VidDryRunBtn.IsEnabled = true;
+            VidStageBtn.IsEnabled = true;
+            VidCancelBtn.IsEnabled = false;
         }
     }
 }

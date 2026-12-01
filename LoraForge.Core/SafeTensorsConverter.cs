@@ -45,7 +45,12 @@ public static class SafeTensorsConverter
 
         SafeTensorsInspection inspection = SafeTensorsInspector.Inspect(inPath);
         string targetArch = NormalizeTargetArch(options.TargetArchitecture, inspection.DetectedArchitecture);
-        string rootPrefix = targetArch == "flux" ? "transformer" : "unet";
+        string rootPrefix = targetArch switch
+        {
+            "wan21" or "wan22" or "ltx2" => "diffusion_model",
+            "flux" => "transformer",
+            _ => "unet"
+        };
 
         using var srcStream = new FileStream(inPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
         if (srcStream.Length < 16)
@@ -367,6 +372,9 @@ public static class SafeTensorsConverter
     private static string NormalizeTargetArch(string? requested, string? detected)
     {
         string raw = (!string.IsNullOrWhiteSpace(requested) ? requested : detected ?? "sdxl").Trim().ToLowerInvariant();
+        if (raw.Contains("wan22") || raw.Contains("wan2.2") || raw.Contains("wan-2.2")) return "wan22";
+        if (raw.Contains("wan")) return "wan21";
+        if (raw.Contains("ltx")) return "ltx2";
         if (raw.Contains("flux")) return "flux";
         if (raw.Contains("pony")) return "pony";
         if (raw.Contains("sdxl") || raw.Contains("xl")) return "sdxl";
@@ -376,6 +384,9 @@ public static class SafeTensorsConverter
 
     private static string ToHavenBaseLabel(string arch) => arch switch
     {
+        "wan22" => "Wan 2.2",
+        "wan21" => "Wan 2.1",
+        "ltx2" => "LTX-2",
         "flux" => "Flux.1 D",
         "pony" => "Pony",
         "sdxl" => "SDXL 1.0",
@@ -385,6 +396,9 @@ public static class SafeTensorsConverter
 
     private static string ToModelSpecArch(string arch) => arch switch
     {
+        "wan22" => "wan-2.2-ti2v",
+        "wan21" => "wan-2.1-t2v",
+        "ltx2" => "ltx-2.5",
         "flux" => "flux-1-dev",
         "pony" or "sdxl" => "stable-diffusion-xl-v1-base",
         "sd2" => "stable-diffusion-v2",

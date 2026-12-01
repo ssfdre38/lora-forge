@@ -25,6 +25,9 @@ public static class Program
                 "prep" => RunPrep(rest),
                 "caption" => RunCaptionAsync(rest, forceWd14: false).GetAwaiter().GetResult(),
                 "wd14" => RunCaptionAsync(rest, forceWd14: true).GetAwaiter().GetResult(),
+                "video-scan" => RunVideoScanAsync(rest).GetAwaiter().GetResult(),
+                "video-prep" => RunVideoPrepAsync(rest).GetAwaiter().GetResult(),
+                "video-caption" => RunVideoCaptionAsync(rest).GetAwaiter().GetResult(),
                 "tags" => RunTags(rest),
                 "emit" => RunEmit(rest),
                 "inspect" => RunInspect(rest),
@@ -373,6 +376,9 @@ public static class Program
                 "sd15" => BaseModelArch.Sd15,
                 "pony" or "ponyxl" => BaseModelArch.PonyXl,
                 "flux" or "flux1" => BaseModelArch.Flux1,
+                "wan21" or "wan2.1" or "wan" => BaseModelArch.Wan21,
+                "wan22" or "wan2.2" => BaseModelArch.Wan22,
+                "ltx" or "ltx2" or "ltx2.3" or "ltx2.5" => BaseModelArch.Ltx2,
                 _ => BaseModelArch.Sdxl
             };
 
@@ -397,6 +403,8 @@ public static class Program
                 NetworkDim = GetIntArg(args, "--rank", defaults.NetworkDim),
                 NetworkAlpha = GetIntArg(args, "--alpha", defaults.NetworkAlpha),
                 Resolution = GetIntArg(args, "--res", defaults.Resolution),
+                VideoFps = GetIntArg(args, "--fps", defaults.VideoFps),
+                VideoFrameCount = GetIntArg(args, "--frames", defaults.VideoFrameCount),
                 UnetLearningRate = GetDoubleArg(args, "--lr", defaults.UnetLearningRate),
                 TextEncoderLearningRate = GetDoubleArg(args, "--te-lr", defaults.TextEncoderLearningRate),
                 GcpProjectId = GetStringArg(args, "--gcp-project", defaults.GcpProjectId),
@@ -524,6 +532,110 @@ public static class Program
         return map;
     }
 
+    private static async Task<int> RunVideoScanAsync(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: lora-forge video-scan <dir> [--min-side 320] [--min-sec 0.8] [--max-sec 60] [--no-ffprobe] [--no-hash] [--json]");
+            return 2;
+        }
+
+        var report = await VideoDatasetEngine.ScanAsync(args[0], new VideoScanOptions
+        {
+            MinShortSide = GetIntArg(args, "--min-side", 320),
+            MinDurationSeconds = GetDoubleArg(args, "--min-sec", 0.8),
+            MaxDurationSeconds = GetDoubleArg(args, "--max-sec", 60.0),
+            UseFfprobe = !HasFlag(args, "--no-ffprobe"),
+            ComputeContentHashes = !HasFlag(args, "--no-hash")
+        }).ConfigureAwait(false);
+
+        if (HasFlag(args, "--json"))
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                report.RootDirectory,
+                report.UsedFfprobe,
+                report.TotalClips,
+                report.CleanClipCount,
+                report.CorruptCount,
+                report.DuplicateCount,
+                report.LowResCount,
+                report.TooShortCount,
+                report.TooLongCount,
+                report.ClipsWithCaptions,
+                report.TotalDurationSeconds,
+                report.ExtensionCounts
+            }, new JsonSerializerOptions { WriteIndented = true }));
+            return 0;
+        }
+
+        Console.WriteLine($"LoRA Forge Video Audit: {report.RootDirectory} ({(report.UsedFfprobe ? "ffprobe" : "header-only")})");
+        Console.WriteLine($"  Total Clips         : {report.TotalClips:N0} ({FormatSize(report.TotalBytes)}, {report.TotalDurationSeconds / 60.0:0.1} min)");
+        Console.WriteLine($"  Clean Candidates    : {report.CleanClipCount:N0} ({FormatSize(report.CleanBytes)})");
+        Console.WriteLine($"  Duplicates / Corrupt: {report.DuplicateCount:N0} dupes | {report.CorruptCount:N0} corrupt");
+        Console.WriteLine($"  Outliers            : {report.LowResCount:N0} low-res | {report.TooShortCount:N0} too-short | {report.TooLongCount:N0} too-long");
+        Console.WriteLine($"  Captioned Clips     : {report.ClipsWithCaptions:N0} / {report.TotalClips:N0}");
+        return 0;
+    }
+
+    private static async Task<int> RunVideoPrepAsync(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("Usage: lora-forge video-prep <src_dir> <dst_dir> [--trigger word] [--width 832] [--height 480] [--fps 16] [--frames 49] [--no-transcode] [--keep-audio] [--dry-run]");
+            return 2;
+        }
+
+        var report = await VideoDatasetEngine.ScanAsync(args[0]).ConfigureAwait(false);
+        var summary = await VideoDatasetEngine.PrepareAsync(report, new VideoPrepOptions
+        {
+            SourceDirectory = args[0],
+            OutputDirectory = args[1],
+            TriggerWord = GetStringArg(args, "--trigger", "motion_style"),
+            TargetWidth = GetIntArg(args, "--width", 832),
+            TargetHeight = GetIntArg(args, "--height", 480),
+            TargetFps = GetIntArg(args, "--fps", 16),
+            TargetFrameCount = GetIntArg(args, "--frames", 49),
+            TranscodeWithFfmpeg = !HasFlag(args, "--no-transcode"),
+            StripAudio = !HasFlag(args, "--keep-audio"),
+            DryRun = HasFlag(args, "--dry-run")
+        }).ConfigureAwait(false);
+
+        Console.WriteLine(summary.DryRun ? "[DRY RUN] Video Prep Summary:" : "Video Dataset Prep Complete:");
+        Console.WriteLine($"  Output Videos       : {summary.OutputVideoDirectory}");
+        Console.WriteLine($"  Exported Clips      : {summary.ExportedClips:N0} (Transcoded: {summary.TranscodedClips:N0}, Hardlinked: {summary.HardlinkedClips:N0}, Copied: {summary.CopiedClips:N0})");
+        Console.WriteLine($"  Captions            : {summary.CaptionsPreserved:N0} preserved | {summary.CaptionsWritten:N0} written");
+        Console.WriteLine($"  Manifest / TOML     : {summary.ManifestPath} | {summary.MusubiTomlPath}");
+        return summary.FailedClips > 0 && summary.ExportedClips == 0 ? 1 : 0;
+    }
+
+    private static async Task<int> RunVideoCaptionAsync(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: lora-forge video-caption <dir> [--engine wd14|vlm] [--wd14-model swinv2|vit|convnext|eva02] [--keyframes 3] [--trigger word] [--threshold 0.35] [--max 0] [--overwrite]");
+            return 2;
+        }
+
+        string engArg = GetStringArg(args, "--engine", "wd14");
+        var summary = await VideoDatasetEngine.CaptionVideosAsync(new VideoCaptionOptions
+        {
+            DatasetDirectory = args[0],
+            Engine = engArg.Equals("vlm", StringComparison.OrdinalIgnoreCase) ? CaptionEngine.VisionLlm : CaptionEngine.Wd14Onnx,
+            TriggerWord = GetStringArg(args, "--trigger", ""),
+            KeyframesPerClip = GetIntArg(args, "--keyframes", 3),
+            Wd14ModelId = GetStringArg(args, "--wd14-model", Wd14Tagger.DefaultModelId),
+            Wd14Threshold = GetDoubleArg(args, "--threshold", 0.35),
+            EndpointUrl = GetStringArg(args, "--endpoint", "http://127.0.0.1:11434"),
+            ModelName = GetStringArg(args, "--model", "auto"),
+            OverwriteExisting = HasFlag(args, "--overwrite"),
+            MaxClips = GetIntArg(args, "--max", 0)
+        }).ConfigureAwait(false);
+
+        Console.WriteLine($"Video Captioning Complete ({summary.ResolvedModelName}): {summary.CaptionedCount:N0} written, {summary.SkippedExistingCount:N0} existing, {summary.SkippedDuplicateCount:N0} dupes skipped, {summary.FailedCount:N0} failed.");
+        return summary.FailedCount > 0 && summary.CaptionedCount == 0 ? 1 : 0;
+    }
+
     private static int UnknownCommand(string cmd)
     {
         Console.Error.WriteLine($"Unknown command '{cmd}'. Run --help for usage.");
@@ -539,8 +651,11 @@ public static class Program
               prep        <src> <dst> [--trigger word] [--repeats 5] [--res 512] [--flat] [--hardlink] [--near-dupes] [--no-index] [--dry-run]
               caption     <dir> [--engine wd14|vlm] [--wd14-model swinv2|vit|convnext|eva02] [--threshold 0.35] [--endpoint http://127.0.0.1:11434] [--model auto] [--trigger word] [--test-image <img_path>] [--overwrite]
               wd14        <dir> [--wd14-model swinv2|vit|convnext|eva02] [--threshold 0.35] [--char-threshold 0.75] [--include-rating] [--trigger word] [--test-image <img_path>] [--overwrite]
+              video-scan  <dir> [--min-side 320] [--min-sec 0.8] [--max-sec 60] [--no-ffprobe] [--json]
+              video-prep  <src> <dst> [--trigger word] [--width 832] [--height 480] [--fps 16] [--frames 49] [--no-transcode] [--dry-run]
+              video-caption <dir> [--engine wd14|vlm] [--keyframes 3] [--trigger word] [--threshold 0.35] [--overwrite]
               tags        <dir> [--top 25] [--prepend word] [--strip "a,b"] [--strip-noise] [--replace "old=new"] [--spaces] [--dry-run]
-              emit        <out_dir> [--profile file.loraforge.json] [--name lora_v1] [--arch sd15|sdxl|ponyxl|flux1] [--backend cuda|tpu] [--tpu-type v6e-4]
+              emit        <out_dir> [--profile file.loraforge.json] [--name lora_v1] [--arch sd15|sdxl|ponyxl|flux1|wan21|wan22|ltx2] [--backend cuda|tpu] [--fps 16] [--frames 49] [--tpu-type v6e-4]
               inspect     <adapter.safetensors> [--write-sidecar] [--trigger word]
               convert     <in.safetensors> <out.safetensors> [--arch sd15|sdxl|ponyxl|flux1] [--alpha 16] [--trigger word]
               haven-check [--url http://127.0.0.1:1234]
