@@ -346,5 +346,6 @@ public sealed record AutoCaptionSummary
     public int CaptionedCount { get; init; }
     public int SkippedExistingCount { get; init; }
     public int FailedCount { get; init; }
+    public string? AbortedReason { get; init; }
     public IReadOnlyList<string> Errors { get; init; } = Array.Empty<string>();
 }

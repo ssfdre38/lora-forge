@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -7,13 +8,124 @@ namespace LoraForge.Core;
 
 /// <summary>
 /// Zero-dependency batch captioning engine supporting local/remote Ollama and OpenAI-compatible
-/// vision endpoints, plus cloud-side WD14 / Florence-2 auto-caption script generation.
+/// vision endpoints (with model discovery, fail-fast fatal error detection, and think=false),
+/// plus cloud-side WD14 / Florence-2 auto-caption script generation.
 /// </summary>
 public static class AutoCaptioner
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
-    /// <summary>Runs resumable concurrent auto-captioning over static images in a dataset directory.</summary>
+    private static readonly string[] ExplicitVisionHints =
+    [
+        "multimodal", "vision", "llava", "-vl", "vl:", "vl-", "minicpm-v", "moondream",
+        "pixtral", "internvl", "florence", "bakllava", "cogvlm", "granite3.2-vision"
+    ];
+
+    private static readonly string[] FamilyVisionHints =
+    [
+        "qwen3.5", "qwen2.5vl", "gemma4:e2b", "gemma4:e4b", "gemma4:26b", "gemma4:31b", "gemma4"
+    ];
+
+    private sealed class FatalEndpointException(string message) : Exception(message);
+
+    /// <summary>Queries Ollama (/api/tags) or OpenAI-compatible (/v1/models) to list installed models, prioritizing vision-capable models.</summary>
+    public static async Task<IReadOnlyList<string>> ListModelsAsync(
+        string endpointUrl,
+        string? apiKey = null,
+        CancellationToken ct = default,
+        HttpMessageHandler? httpHandler = null)
+    {
+        string baseUrl = (endpointUrl ?? "http://127.0.0.1:11434").Trim().TrimEnd('/');
+        bool openAi = IsOpenAiCompatibleEndpoint(baseUrl);
+
+        string uri;
+        if (openAi)
+        {
+            string root = baseUrl.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase)
+                ? baseUrl[..^"/chat/completions".Length]
+                : baseUrl;
+            uri = $"{root.TrimEnd('/')}/models";
+        }
+        else
+        {
+            string root = baseUrl.EndsWith("/api/generate", StringComparison.OrdinalIgnoreCase)
+                ? baseUrl[..^"/api/generate".Length]
+                : baseUrl;
+            uri = $"{root.TrimEnd('/')}/api/tags";
+        }
+
+        using var http = httpHandler is null
+            ? new HttpClient()
+            : new HttpClient(httpHandler, disposeHandler: false);
+        http.Timeout = TimeSpan.FromSeconds(10);
+
+        if (!string.IsNullOrWhiteSpace(apiKey))
+        {
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey.Trim());
+        }
+
+        using HttpResponseMessage resp = await http.GetAsync(uri, ct).ConfigureAwait(false);
+        string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            throw new HttpRequestException($"HTTP {(int)resp.StatusCode} from {uri}: {Truncate(body, 200)}");
+        }
+
+        var models = new List<string>();
+        using JsonDocument doc = JsonDocument.Parse(body);
+        if (openAi)
+        {
+            if (doc.RootElement.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in data.EnumerateArray())
+                {
+                    if (el.TryGetProperty("id", out var id) && id.GetString() is string name && !string.IsNullOrWhiteSpace(name))
+                    {
+                        models.Add(name);
+                    }
+                }
+            }
+        }
+        else
+        {
+            if (doc.RootElement.TryGetProperty("models", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in arr.EnumerateArray())
+                {
+                    if (el.TryGetProperty("name", out var n) && n.GetString() is string name && !string.IsNullOrWhiteSpace(name))
+                    {
+                        models.Add(name);
+                    }
+                }
+            }
+        }
+
+        return models
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(GetVisionRank)
+            .ThenBy(m => m, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    /// <summary>Ranks model tags so explicitly multimodal/vision models sort ahead of potentially text-only family quants.</summary>
+    public static int GetVisionRank(string modelName)
+    {
+        if (string.IsNullOrWhiteSpace(modelName)) return 0;
+        foreach (string hint in ExplicitVisionHints)
+        {
+            if (modelName.Contains(hint, StringComparison.OrdinalIgnoreCase)) return 2;
+        }
+        foreach (string hint in FamilyVisionHints)
+        {
+            if (modelName.Contains(hint, StringComparison.OrdinalIgnoreCase)) return 1;
+        }
+        return 0;
+    }
+
+    /// <summary>Heuristic check for whether a model tag is likely vision/multimodal capable.</summary>
+    public static bool IsLikelyVisionModel(string modelName) => GetVisionRank(modelName) > 0;
+
+    /// <summary>Runs resumable concurrent auto-captioning over static images with fail-fast detection on fatal endpoint/model errors.</summary>
     public static async Task<AutoCaptionSummary> CaptionDirectoryAsync(
         AutoCaptionOptions options,
         IProgress<(int Done, int Total, string CurrentFile)>? progress = null,
@@ -47,6 +159,8 @@ public static class AutoCaptioner
         int captioned = 0;
         int skipped = 0;
         int failed = 0;
+        int consecutiveInitialFailures = 0;
+        string? abortedReason = null;
         var errors = new ConcurrentBag<string>();
 
         using var http = httpHandler is null
@@ -59,17 +173,28 @@ public static class AutoCaptioner
             http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", options.ApiKey.Trim());
         }
 
+        using var abortCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var linkedCt = abortCts.Token;
+
         using var sem = new SemaphoreSlim(Math.Clamp(options.MaxConcurrency, 1, 16));
         var tasks = targets.Select(async entry =>
         {
-            await sem.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                ct.ThrowIfCancellationRequested();
+                await sem.WaitAsync(linkedCt).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            try
+            {
+                linkedCt.ThrowIfCancellationRequested();
                 string sidecarPath = Path.ChangeExtension(entry.FullPath, ".txt");
                 if (!options.OverwriteExisting && File.Exists(sidecarPath))
                 {
-                    string existing = await File.ReadAllTextAsync(sidecarPath, ct).ConfigureAwait(false);
+                    string existing = await File.ReadAllTextAsync(sidecarPath, linkedCt).ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(existing))
                     {
                         Interlocked.Increment(ref skipped);
@@ -79,15 +204,27 @@ public static class AutoCaptioner
                     }
                 }
 
-                string rawCaption = await RequestCaptionAsync(http, entry, options, ct).ConfigureAwait(false);
+                string rawCaption = await RequestCaptionAsync(http, entry, options, linkedCt).ConfigureAwait(false);
                 string cleanCaption = NormalizeCaption(rawCaption, options.TriggerWord);
                 if (string.IsNullOrWhiteSpace(cleanCaption))
                 {
                     throw new InvalidOperationException("Vision model returned an empty caption.");
                 }
 
-                await File.WriteAllTextAsync(sidecarPath, cleanCaption, Utf8NoBom, ct).ConfigureAwait(false);
+                await File.WriteAllTextAsync(sidecarPath, cleanCaption, Utf8NoBom, linkedCt).ConfigureAwait(false);
                 Interlocked.Increment(ref captioned);
+                Interlocked.Exchange(ref consecutiveInitialFailures, 0);
+            }
+            catch (FatalEndpointException fex)
+            {
+                Interlocked.Increment(ref failed);
+                errors.Add($"{entry.RelativePath}: {fex.Message}");
+                Interlocked.CompareExchange(ref abortedReason, fex.Message, null);
+                abortCts.Cancel();
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && abortedReason is not null)
+            {
+                // Stopped early due to fatal endpoint/model failure on another worker.
             }
             catch (OperationCanceledException)
             {
@@ -97,6 +234,12 @@ public static class AutoCaptioner
             {
                 Interlocked.Increment(ref failed);
                 errors.Add($"{entry.RelativePath}: {ex.Message}");
+                if (Volatile.Read(ref captioned) == 0 && Interlocked.Increment(ref consecutiveInitialFailures) >= 5)
+                {
+                    string reason = $"Aborted early after 5 consecutive initial failures (last error: {ex.Message})";
+                    Interlocked.CompareExchange(ref abortedReason, reason, null);
+                    abortCts.Cancel();
+                }
             }
             finally
             {
@@ -107,6 +250,7 @@ public static class AutoCaptioner
         });
 
         await Task.WhenAll(tasks).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
 
         return new AutoCaptionSummary
         {
@@ -114,6 +258,7 @@ public static class AutoCaptioner
             CaptionedCount = captioned,
             SkippedExistingCount = skipped,
             FailedCount = failed,
+            AbortedReason = abortedReason,
             Errors = errors.OrderBy(e => e, StringComparer.OrdinalIgnoreCase).ToList()
         };
     }
@@ -178,12 +323,14 @@ public static class AutoCaptioner
                 ? baseUrl
                 : $"{baseUrl}/api/generate";
 
+            // Set think=false so reasoning-capable VLMs (Gemma 4, Qwen 3.5) emit tags directly into `response`.
             var payload = new
             {
                 model = modelName,
                 prompt,
                 images = new[] { b64 },
                 stream = false,
+                think = false,
                 options = new { temperature = 0.2, num_predict = 220 }
             };
             return (uri, JsonSerializer.Serialize(payload));
@@ -434,33 +581,59 @@ public static class AutoCaptioner
             Content = new StringContent(body, Utf8NoBom, "application/json")
         };
 
-        using HttpResponseMessage resp = await http.SendAsync(req, ct).ConfigureAwait(false);
-        string responseText = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        if (!resp.IsSuccessStatusCode)
+        HttpResponseMessage resp;
+        try
         {
-            throw new HttpRequestException($"HTTP {(int)resp.StatusCode}: {Truncate(responseText, 240)}");
+            resp = await http.SendAsync(req, ct).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new FatalEndpointException($"Endpoint unreachable ({uri}): {ex.Message}");
         }
 
-        using JsonDocument doc = JsonDocument.Parse(responseText);
-        if (IsOpenAiCompatibleEndpoint(options.EndpointUrl))
+        using (resp)
         {
-            if (doc.RootElement.TryGetProperty("choices", out var choices) &&
-                choices.ValueKind == JsonValueKind.Array &&
-                choices.GetArrayLength() > 0)
+            string responseText = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
             {
-                var msg = choices[0].GetProperty("message");
-                if (msg.TryGetProperty("content", out var content))
+                string detail = $"HTTP {(int)resp.StatusCode}: {Truncate(responseText, 240)}";
+                if (resp.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 {
-                    return content.GetString() ?? string.Empty;
+                    throw new FatalEndpointException($"{detail} — verify Endpoint URL, Model Name (use Detect Models), or API Key.");
                 }
+                if (resp.StatusCode == HttpStatusCode.BadRequest &&
+                    (responseText.Contains("does not support", StringComparison.OrdinalIgnoreCase) ||
+                     responseText.Contains("not a vision", StringComparison.OrdinalIgnoreCase) ||
+                     responseText.Contains("missing image", StringComparison.OrdinalIgnoreCase)))
+                {
+                    throw new FatalEndpointException($"{detail} — selected model does not support vision inputs.");
+                }
+                throw new HttpRequestException(detail);
             }
-            return string.Empty;
-        }
-        else
-        {
-            return doc.RootElement.TryGetProperty("response", out var r)
-                ? (r.GetString() ?? string.Empty)
-                : string.Empty;
+
+            using JsonDocument doc = JsonDocument.Parse(responseText);
+            if (IsOpenAiCompatibleEndpoint(options.EndpointUrl))
+            {
+                if (doc.RootElement.TryGetProperty("choices", out var choices) &&
+                    choices.ValueKind == JsonValueKind.Array &&
+                    choices.GetArrayLength() > 0)
+                {
+                    var msg = choices[0].GetProperty("message");
+                    if (msg.TryGetProperty("content", out var content))
+                    {
+                        return content.GetString() ?? string.Empty;
+                    }
+                }
+                return string.Empty;
+            }
+            else
+            {
+                if (doc.RootElement.TryGetProperty("response", out var r) && r.GetString() is string text && !string.IsNullOrWhiteSpace(text))
+                {
+                    return text;
+                }
+                return string.Empty;
+            }
         }
     }
 

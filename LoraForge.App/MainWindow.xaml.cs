@@ -510,6 +510,10 @@ public partial class MainWindow : Window
         {
             var summary = await AutoCaptioner.CaptionDirectoryAsync(opts, progress, ct);
             var sb = new StringBuilder(PrepLogBox.Text);
+            if (!string.IsNullOrWhiteSpace(summary.AbortedReason))
+            {
+                sb.AppendLine($"[STOPPED EARLY] {summary.AbortedReason}");
+            }
             sb.AppendLine($"Total Images : {summary.TotalImages:N0}");
             sb.AppendLine($"Captioned    : {summary.CaptionedCount:N0}");
             sb.AppendLine($"Skipped      : {summary.SkippedExistingCount:N0}");
@@ -519,7 +523,9 @@ public partial class MainWindow : Window
                 sb.AppendLine($"  ERR: {err}");
             }
             PrepLogBox.Text = sb.ToString();
-            StatusText.Text = $"Auto-caption complete: {summary.CaptionedCount:N0} written, {summary.SkippedExistingCount:N0} skipped, {summary.FailedCount:N0} failed.";
+            StatusText.Text = !string.IsNullOrWhiteSpace(summary.AbortedReason)
+                ? $"Auto-caption stopped early: {summary.AbortedReason}"
+                : $"Auto-caption complete: {summary.CaptionedCount:N0} written, {summary.SkippedExistingCount:N0} skipped, {summary.FailedCount:N0} failed.";
         }
         catch (OperationCanceledException)
         {
@@ -535,6 +541,58 @@ public partial class MainWindow : Window
         {
             RunAutoCaptionBtn.IsEnabled = true;
             CapCancelBtn.IsEnabled = false;
+        }
+    }
+
+    private async void DetectCapModels_Click(object sender, RoutedEventArgs e)
+    {
+        DetectCapModelsBtn.IsEnabled = false;
+        string endpoint = CapEndpointBox.Text.Trim();
+        StatusText.Text = $"Querying available models on {endpoint}...";
+        try
+        {
+            var models = await AutoCaptioner.ListModelsAsync(endpoint, CapApiKeyBox.Text.Trim());
+            CapDetectedModelsBox.ItemsSource = models;
+            if (models.Count > 0)
+            {
+                string current = CapModelBox.Text.Trim();
+                bool currentExists = models.Contains(current, StringComparer.OrdinalIgnoreCase);
+                if (!currentExists)
+                {
+                    CapDetectedModelsBox.SelectedIndex = 0;
+                    CapModelBox.Text = models[0];
+                }
+                else
+                {
+                    CapDetectedModelsBox.SelectedItem = models.First(m => m.Equals(current, StringComparison.OrdinalIgnoreCase));
+                }
+                int visionCount = models.Count(AutoCaptioner.IsLikelyVisionModel);
+                PrepLogBox.Text = $"[DETECTED {models.Count} MODELS ON {endpoint}] ({visionCount} likely vision-capable, sorted first)\n" +
+                    string.Join("\n", models.Take(20).Select(m => (AutoCaptioner.IsLikelyVisionModel(m) ? "  [vision] " : "           ") + m));
+                StatusText.Text = $"Detected {models.Count} models on {endpoint}. Selected '{CapModelBox.Text}'.";
+            }
+            else
+            {
+                PrepLogBox.Text = $"No models returned by {endpoint}.";
+                StatusText.Text = $"No models found on {endpoint}.";
+            }
+        }
+        catch (Exception ex)
+        {
+            PrepLogBox.Text = $"Model detection error ({endpoint}): {ex.Message}";
+            StatusText.Text = $"Model detection failed: {ex.Message}";
+        }
+        finally
+        {
+            DetectCapModelsBtn.IsEnabled = true;
+        }
+    }
+
+    private void CapDetectedModels_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isLoaded && CapDetectedModelsBox.SelectedItem is string picked && !string.IsNullOrWhiteSpace(picked))
+        {
+            CapModelBox.Text = picked;
         }
     }
 

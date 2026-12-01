@@ -158,9 +158,22 @@ public static class Program
 
     private static async Task<int> RunCaptionAsync(string[] args)
     {
+        if (HasFlag(args, "--list-models"))
+        {
+            string ep = GetStringArg(args, "--endpoint", "http://127.0.0.1:11434");
+            string key = GetStringArg(args, "--api-key", "");
+            var models = await AutoCaptioner.ListModelsAsync(ep, key).ConfigureAwait(false);
+            Console.WriteLine($"Detected {models.Count} models on {ep}:");
+            foreach (string m in models)
+            {
+                Console.WriteLine($"  {(AutoCaptioner.IsLikelyVisionModel(m) ? "[vision]" : "        ")} {m}");
+            }
+            return 0;
+        }
+
         if (args.Length < 1)
         {
-            Console.Error.WriteLine("Usage: lora-forge caption <dataset_dir> [--endpoint http://127.0.0.1:11434] [--model llava] [--trigger word] [--api-key KEY] [--concurrency 2] [--max 0] [--overwrite]");
+            Console.Error.WriteLine("Usage: lora-forge caption <dataset_dir> [--endpoint http://127.0.0.1:11434] [--model gemma4-nano:e2b-multimodal] [--trigger word] [--api-key KEY] [--concurrency 1] [--max 0] [--overwrite] [--list-models]");
             return 2;
         }
 
@@ -171,7 +184,7 @@ public static class Program
             ModelName = GetStringArg(args, "--model", "llava"),
             ApiKey = GetStringArg(args, "--api-key", ""),
             TriggerWord = GetStringArg(args, "--trigger", ""),
-            MaxConcurrency = GetIntArg(args, "--concurrency", 2),
+            MaxConcurrency = GetIntArg(args, "--concurrency", 1),
             MaxImages = GetIntArg(args, "--max", 0),
             OverwriteExisting = HasFlag(args, "--overwrite")
         };
@@ -188,6 +201,10 @@ public static class Program
         });
 
         var summary = await AutoCaptioner.CaptionDirectoryAsync(opts, progress).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(summary.AbortedReason))
+        {
+            Console.Error.WriteLine($"  [STOPPED EARLY] {summary.AbortedReason}");
+        }
         Console.WriteLine($"Captioning complete: {summary.CaptionedCount:N0} written, {summary.SkippedExistingCount:N0} skipped, {summary.FailedCount:N0} failed.");
         foreach (string err in summary.Errors.Take(10))
         {

@@ -40,6 +40,7 @@ public static class TestRunner
             Test("HavenBridgeTelemetryAndSmokeRenderMocked", () => TestHavenBridgeAsync().GetAwaiter().GetResult());
             Test("SafeTensorsPeftToHavenBinaryConverter", () => TestSafeTensorsConverter(tempRoot));
             Test("PerceptualDHashNearDuplicateKeepsHigherRes", () => TestPerceptualNearDuplicates(tempRoot));
+            Test("AutoCaptionerModelDiscoveryAndFailFast404", () => TestAutoCaptionerDiscoveryAndFailFastAsync(tempRoot).GetAwaiter().GetResult());
         }
         finally
         {
@@ -455,6 +456,45 @@ public static class TestRunner
         Assert(cap2 == "forge_tok, studio portrait, crisp detail", $"OpenAI caption mismatch: '{cap2}'");
     }
 
+    private static async Task TestAutoCaptionerDiscoveryAndFailFastAsync(string root)
+    {
+        // 1. Verify Ollama vision payload disables thinking mode (`think: false`).
+        var (_, ollamaBody) = AutoCaptioner.BuildVisionRequest("http://127.0.0.1:11434", "gemma4:e2b", "tags", [1, 2, 3], MediaFormat.Png);
+        Assert(ollamaBody.Contains("\"think\":false"), $"Expected think:false in Ollama payload: {ollamaBody}");
+
+        // 2. Verify Ollama /api/tags model discovery prioritizes vision/multimodal models.
+        var tagsHandler = new MockVisionHandler(req =>
+        {
+            Assert(req.RequestUri!.AbsolutePath == "/api/tags", $"Unexpected path: {req.RequestUri}");
+            return """{"models":[{"name":"tinyllama:latest"},{"name":"gemma4-nano:e2b-multimodal"},{"name":"qwen3.5:2b"}]}""";
+        });
+        var models = await AutoCaptioner.ListModelsAsync("http://127.0.0.1:11434", httpHandler: tagsHandler);
+        Assert(models.Count == 3, $"Expected 3 models, got {models.Count}");
+        Assert(models[0] == "gemma4-nano:e2b-multimodal" && models[1] == "qwen3.5:2b",
+            $"Expected vision models sorted first, got: {string.Join(", ", models)}");
+
+        // 3. Verify HTTP 404 model-not-found fails fast instead of hammering all images.
+        string ds = Path.Combine(root, "failfast_ds");
+        Directory.CreateDirectory(ds);
+        for (int i = 1; i <= 25; i++)
+        {
+            File.WriteAllBytes(Path.Combine(ds, $"img_{i:D2}.png"), MakeFakePng(512, 512, (byte)i));
+        }
+
+        int callCount = 0;
+        var notFoundHandler = new StatusCodeMockHandler(HttpStatusCode.NotFound, "{\"error\":\"model 'llava' not found\"}", () => Interlocked.Increment(ref callCount));
+        var summary = await AutoCaptioner.CaptionDirectoryAsync(new AutoCaptionOptions
+        {
+            DatasetDirectory = ds,
+            EndpointUrl = "http://127.0.0.1:11434",
+            ModelName = "llava",
+            MaxConcurrency = 1
+        }, httpHandler: notFoundHandler);
+
+        Assert(!string.IsNullOrWhiteSpace(summary.AbortedReason), "Expected AbortedReason on HTTP 404");
+        Assert(callCount == 1, $"Expected fail-fast after 1 HTTP call instead of 25, got {callCount}");
+    }
+
     private static void TestSafeTensorsPeftWarning(string root)
     {
         string path = Path.Combine(root, "raw_peft.safetensors");
@@ -749,6 +789,18 @@ public static class TestRunner
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(json, Encoding.UTF8, "application/json")
+            });
+        }
+    }
+
+    private sealed class StatusCodeMockHandler(HttpStatusCode code, string body, Action onCall) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            onCall();
+            return Task.FromResult(new HttpResponseMessage(code)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
             });
         }
     }

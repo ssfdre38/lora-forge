@@ -515,25 +515,44 @@
                                     <TextBox x:Name="CapTargetDirBox" Margin="0,0,0,8"/>
 
                                     <TextBlock Text="Vision Endpoint (Ollama :11434 or OpenAI .../v1)" Foreground="#94A3B8" FontSize="11.5" Margin="0,0,0,4"/>
-                                    <TextBox x:Name="CapEndpointBox" Text="http://127.0.0.1:11434" Margin="0,0,0,8"/>
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="CapEndpointBox" Grid.Column="0" Text="http://127.0.0.1:11434" Margin="0,0,8,0"/>
+                                        <Button x:Name="DetectCapModelsBtn" Grid.Column="1" Content="Detect Models" Style="{StaticResource SecondaryBtn}" Padding="10,6" Click="DetectCapModels_Click"/>
+                                    </Grid>
 
-                                    <UniformGrid Columns="3" Margin="0,0,0,8">
-                                        <StackPanel Margin="0,0,8,0">
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="1.2*"/>
+                                            <ColumnDefinition Width="1*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
                                             <TextBlock Text="Model Name" Foreground="#94A3B8" FontSize="11"/>
                                             <TextBox x:Name="CapModelBox" Text="llava"/>
                                         </StackPanel>
+                                        <StackPanel Grid.Column="1">
+                                            <TextBlock Text="Detected Endpoint Models" Foreground="#94A3B8" FontSize="11"/>
+                                            <ComboBox x:Name="CapDetectedModelsBox" SelectionChanged="CapDetectedModels_Changed"/>
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <UniformGrid Columns="3" Margin="0,0,0,8">
                                         <StackPanel Margin="0,0,8,0">
                                             <TextBlock Text="Concurrency" Foreground="#94A3B8" FontSize="11"/>
-                                            <TextBox x:Name="CapConcurrencyBox" Text="2"/>
+                                            <TextBox x:Name="CapConcurrencyBox" Text="1" ToolTip="Keep 1 on CPU-only Ollama; raise to 2-4 on multi-GPU or cloud APIs"/>
+                                        </StackPanel>
+                                        <StackPanel Margin="0,0,8,0">
+                                            <TextBlock Text="Max Images (0=all)" Foreground="#94A3B8" FontSize="11"/>
+                                            <TextBox x:Name="CapMaxBox" Text="0" ToolTip="Set e.g. 5 or 10 to test prompt/model quality before running all images"/>
                                         </StackPanel>
                                         <StackPanel>
-                                            <TextBlock Text="Max Images (0=all)" Foreground="#94A3B8" FontSize="11"/>
-                                            <TextBox x:Name="CapMaxBox" Text="0"/>
+                                            <TextBlock Text="API Key (optional)" Foreground="#94A3B8" FontSize="11"/>
+                                            <TextBox x:Name="CapApiKeyBox" Text=""/>
                                         </StackPanel>
                                     </UniformGrid>
-
-                                    <TextBlock Text="Optional Bearer API Key" Foreground="#94A3B8" FontSize="11"/>
-                                    <TextBox x:Name="CapApiKeyBox" Text="" Margin="0,2,0,8"/>
 
                                     <CheckBox x:Name="CapOverwriteCheck" Content="Overwrite existing non-empty .txt captions" IsChecked="False"/>
 
