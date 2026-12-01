@@ -514,6 +514,8 @@ public partial class MainWindow : Window
         }
 
         int loggedLive = 0;
+        int processedInRun = 0;
+        System.Diagnostics.Stopwatch? rateSw = null;
         var progress = new Progress<(int Done, int Total, string File)>(p =>
         {
             if (p.Total <= 0)
@@ -524,16 +526,23 @@ public partial class MainWindow : Window
                 return;
             }
 
-            string rateSuffix = "";
-            if (p.Done > 0 && sw.Elapsed.TotalSeconds > 1.0)
+            bool isSkip = p.File.StartsWith("[skip]", StringComparison.Ordinal);
+            if (!isSkip)
             {
-                double rate = p.Done / sw.Elapsed.TotalSeconds;
+                rateSw ??= System.Diagnostics.Stopwatch.StartNew();
+                processedInRun++;
+            }
+
+            string rateSuffix = "";
+            if (rateSw is not null && processedInRun >= 2 && rateSw.Elapsed.TotalSeconds > 0.5)
+            {
+                double rate = processedInRun / rateSw.Elapsed.TotalSeconds;
                 double remSec = Math.Max(0, (p.Total - p.Done) / Math.Max(rate, 0.001));
-                rateSuffix = $" ({rate:0.1} img/s, ETA ~{TimeSpan.FromSeconds(remSec):hh\\:mm\\:ss})";
+                rateSuffix = $" ({rate:F1} img/s, ETA ~{TimeSpan.FromSeconds(remSec):hh\\:mm\\:ss})";
             }
 
             StatusText.Text = $"Auto-captioning {p.Done:N0} / {p.Total:N0}{rateSuffix}: {p.File}";
-            if (!p.File.StartsWith("[skip]", StringComparison.Ordinal) && (loggedLive < 60 || p.Done % 100 == 0 || p.Done == p.Total))
+            if (!isSkip && (loggedLive < 60 || p.Done % 100 == 0 || p.Done == p.Total))
             {
                 loggedLive++;
                 PrepLogBox.AppendText($"  [{p.Done}/{p.Total}] {p.File}\n");
