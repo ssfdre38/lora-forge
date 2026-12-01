@@ -146,20 +146,22 @@ public partial class MainWindow : Window
         int minSide = int.TryParse(ScanMinSideBox.Text, out int ms) ? ms : 384;
         double maxAr = double.TryParse(ScanMaxAspectBox.Text, CultureInfo.InvariantCulture, out double ar) ? ar : 2.2;
         bool hash = ScanHashCheck.IsChecked == true;
+        bool nearDupe = ScanNearDupeCheck.IsChecked == true;
 
         var opts = new DatasetScanOptions
         {
             TargetResolution = targetRes,
             MinShortSide = minSide,
             MaxAspectRatio = maxAr,
-            ComputeContentHashes = hash
+            ComputeContentHashes = hash,
+            ComputePerceptualHashes = nearDupe
         };
 
         var progress = new Progress<int>(cnt => StatusText.Text = $"Scanned {cnt:N0} files...");
 
         try
         {
-            var report = await Task.Run(() => DatasetScanner.Scan(rootDir, opts, progress, ct), ct);
+            var report = await Task.Run(() => DatasetScanner.Scan(rootDir, opts, progress, ct, WicPerceptualHasher.ComputeDHash64), ct);
             _lastReport = report;
             BindAuditReport(report);
             StatusText.Text = $"Scan complete: {report.CuratedCleanCount:N0} clean candidates out of {report.TotalFiles:N0} files ({LoraForge.Core.Program.FormatSize(report.CleanBytes)}).";
@@ -183,7 +185,9 @@ public partial class MainWindow : Window
     private void BindAuditReport(DatasetAuditReport report)
     {
         KpiClean.Text = report.CuratedCleanCount.ToString("N0");
-        KpiDupes.Text = report.DuplicateCount.ToString("N0");
+        KpiDupes.Text = report.NearDuplicateCount > 0
+            ? $"{report.DuplicateCount:N0} + {report.NearDuplicateCount:N0} near"
+            : report.DuplicateCount.ToString("N0");
         KpiAnim.Text = report.AnimatedOrVideoCount.ToString("N0");
         KpiOutliers.Text = $"{report.LowResCount + report.ExtremeAspectCount:N0}";
         KpiCaptions.Text = $"{report.ImagesWithCaptions:N0} / {report.StaticImageCount:N0}";
@@ -267,7 +271,7 @@ public partial class MainWindow : Window
         {
             1 => filtered.Where(r => r.Kind == MediaKind.StaticImage && r.Flags == ExclusionFlags.None),
             2 => filtered.Where(r => r.Flags != ExclusionFlags.None),
-            3 => filtered.Where(r => r.Flags.HasFlag(ExclusionFlags.DuplicateHash)),
+            3 => filtered.Where(r => r.Flags.HasFlag(ExclusionFlags.DuplicateHash) || r.Flags.HasFlag(ExclusionFlags.NearDuplicate)),
             4 => filtered.Where(r => r.Kind == MediaKind.StaticImage && !r.HasCaption),
             5 => filtered.Where(r => r.Kind == MediaKind.StaticImage && r.HasCaption),
             _ => filtered
@@ -669,6 +673,7 @@ public partial class MainWindow : Window
         {
             SafeTensorsInspection info = SafeTensorsInspector.Inspect(path);
             _lastInspection = info;
+            ConvertPeftBtn.IsEnabled = true;
             WriteSidecarBtn.IsEnabled = true;
             DeployHavenBtn.IsEnabled = true;
             HavenWeightBox.Text = info.RecommendedWeight.ToString("0.00", CultureInfo.InvariantCulture);
@@ -712,9 +717,60 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             _lastInspection = null;
+            ConvertPeftBtn.IsEnabled = false;
             WriteSidecarBtn.IsEnabled = false;
             DeployHavenBtn.IsEnabled = false;
             InspectOutputBox.Text = $"Inspection error: {ex.Message}";
+        }
+    }
+
+    private async void ConvertPeftToHaven_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lastInspection is null) return;
+
+        string dir = Path.GetDirectoryName(_lastInspection.FilePath) ?? ".";
+        string stem = Path.GetFileNameWithoutExtension(_lastInspection.FilePath);
+        var dlg = new SaveFileDialog
+        {
+            Title = "Save Haven-Compatible SafeTensors LoRA",
+            Filter = "SafeTensors LoRA (*.safetensors)|*.safetensors",
+            InitialDirectory = dir,
+            FileName = $"{stem}_haven.safetensors"
+        };
+        if (dlg.ShowDialog() != true) return;
+
+        ConvertPeftBtn.IsEnabled = false;
+        string inPath = _lastInspection.FilePath;
+        string outPath = dlg.FileName;
+        string trigger = InspectTriggerOverrideBox.Text.Trim();
+        StatusText.Text = $"Streaming binary conversion -> {Path.GetFileName(outPath)}...";
+
+        try
+        {
+            var summary = await Task.Run(() => SafeTensorsConverter.ConvertToHaven(new SafeTensorsConversionOptions
+            {
+                InputPath = inPath,
+                OutputPath = outPath,
+                TriggerWord = trigger,
+                WriteHavenSidecar = true
+            }));
+
+            InspectPathBox.Text = summary.OutputPath;
+            InspectAdapter(summary.OutputPath);
+            StatusText.Text = $"Converted to Haven format: {summary.RenamedTensors:N0} renamed, {summary.InjectedAlphaScalars:N0} .alpha scalars injected.";
+            MessageBox.Show(
+                $"Converted LoRA successfully!\n\nFile: {summary.OutputPath}\nArch: {summary.TargetArchitecture}\nRenamed tensors: {summary.RenamedTensors:N0}\nInjected .alpha scalars: {summary.InjectedAlphaScalars:N0} (alpha={summary.EffectiveAlpha:0.##})",
+                "PEFT -> Haven Conversion Complete",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "Conversion Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            ConvertPeftBtn.IsEnabled = _lastInspection is not null;
         }
     }
 
@@ -825,7 +881,8 @@ public partial class MainWindow : Window
                 TargetResolution = scanRes,
                 MinShortSide = minSide,
                 MaxAspectRatio = maxAr,
-                ComputeContentHashes = ScanHashCheck.IsChecked == true
+                ComputeContentHashes = ScanHashCheck.IsChecked == true,
+                ComputePerceptualHashes = ScanNearDupeCheck.IsChecked == true
             },
             Prep = new DatasetPrepOptions
             {
@@ -892,6 +949,7 @@ public partial class MainWindow : Window
             ScanMinSideBox.Text = proj.Scan.MinShortSide.ToString();
             ScanMaxAspectBox.Text = proj.Scan.MaxAspectRatio.ToString("0.##", CultureInfo.InvariantCulture);
             ScanHashCheck.IsChecked = proj.Scan.ComputeContentHashes;
+            ScanNearDupeCheck.IsChecked = proj.Scan.ComputePerceptualHashes;
 
             PrepTriggerBox.Text = proj.Prep.TriggerWord;
             PrepRepeatsBox.Text = proj.Prep.Repeats.ToString();

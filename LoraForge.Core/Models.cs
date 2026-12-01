@@ -48,7 +48,8 @@ public enum ExclusionFlags
     CorruptHeader = 1 << 1,
     DuplicateHash = 1 << 2,
     LowResolution = 1 << 3,
-    ExtremeAspectRatio = 1 << 4
+    ExtremeAspectRatio = 1 << 4,
+    NearDuplicate = 1 << 5
 }
 
 /// <summary>Result returned by parsing binary image/video headers.</summary>
@@ -71,6 +72,8 @@ public sealed record DatasetScanOptions
     public int? MaxBucketResolution { get; init; }
     public int BucketStep { get; init; } = 64;
     public bool ComputeContentHashes { get; init; } = true;
+    public bool ComputePerceptualHashes { get; init; } = false;
+    public int MaxNearDuplicateDistance { get; init; } = 6;
 
     public int EffectiveMaxBucketResolution =>
         MaxBucketResolution is > 0 ? MaxBucketResolution.Value : Math.Max(1024, TargetResolution * 2);
@@ -89,6 +92,8 @@ public sealed record MediaEntry
     public int Width { get; init; }
     public int Height { get; init; }
     public string? Sha256 { get; init; }
+    public ulong? PerceptualHash { get; init; }
+    public string? NearDuplicateOf { get; init; }
     public bool HasCaption { get; init; }
     public string? CaptionPreview { get; init; }
     public string? BucketLabel { get; init; }
@@ -113,6 +118,7 @@ public sealed record DatasetAuditReport
     public int AnimatedOrVideoCount { get; init; }
     public int CorruptCount { get; init; }
     public int DuplicateCount { get; init; }
+    public int NearDuplicateCount { get; init; }
     public int LowResCount { get; init; }
     public int ExtremeAspectCount { get; init; }
     public int CaptionSidecarCount { get; init; }
@@ -135,6 +141,7 @@ public sealed record DatasetPrepOptions
     public bool IncludeLowResolution { get; init; }
     public bool IncludeExtremeAspect { get; init; }
     public bool IncludeDuplicates { get; init; }
+    public bool IncludeNearDuplicates { get; init; }
     public bool UseKohyaFolderLayout { get; init; } = true;
     public bool PreserveExistingCaptions { get; init; } = true;
     public string DefaultFallbackTags { get; init; } = "";
@@ -292,6 +299,30 @@ public sealed record HavenLoraInfo(
     string? BaseArch,
     double RecommendedWeight,
     IReadOnlyList<string> Triggers);
+
+/// <summary>Options for streaming binary PEFT -> Haven/sd.cpp SafeTensors LoRA conversion.</summary>
+public sealed record SafeTensorsConversionOptions
+{
+    public required string InputPath { get; init; }
+    public required string OutputPath { get; init; }
+    public string? TargetArchitecture { get; init; }
+    public double? OverrideAlpha { get; init; }
+    public string? TriggerWord { get; init; }
+    public bool WriteHavenSidecar { get; init; } = true;
+}
+
+/// <summary>Result returned by SafeTensorsConverter.ConvertToHaven.</summary>
+public sealed record SafeTensorsConversionSummary
+{
+    public required string OutputPath { get; init; }
+    public string? SidecarPath { get; init; }
+    public required string TargetArchitecture { get; init; }
+    public int TotalOutputTensors { get; init; }
+    public int RenamedTensors { get; init; }
+    public int InjectedAlphaScalars { get; init; }
+    public double EffectiveAlpha { get; init; }
+    public long OutputFileBytes { get; init; }
+}
 
 /// <summary>Configuration for local/remote vision-model batch auto-captioning (Ollama or OpenAI-compatible VLM).</summary>
 public sealed record AutoCaptionOptions

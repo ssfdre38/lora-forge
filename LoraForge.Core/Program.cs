@@ -27,6 +27,7 @@ public static class Program
                 "tags" => RunTags(rest),
                 "emit" => RunEmit(rest),
                 "inspect" => RunInspect(rest),
+                "convert" => RunConvert(rest),
                 "haven-check" => RunHavenCheckAsync(rest).GetAwaiter().GetResult(),
                 _ => UnknownCommand(cmd)
             };
@@ -42,7 +43,7 @@ public static class Program
     {
         if (args.Length == 0)
         {
-            Console.Error.WriteLine("Usage: lora-forge scan <dataset_dir> [--res 512|1024] [--min-side 384] [--max-aspect 2.2] [--no-hash] [--json]");
+            Console.Error.WriteLine("Usage: lora-forge scan <dataset_dir> [--res 512|1024] [--min-side 384] [--max-aspect 2.2] [--no-hash] [--near-dupes] [--hamming 6] [--json]");
             return 2;
         }
 
@@ -53,7 +54,9 @@ public static class Program
             TargetResolution = res,
             MinShortSide = GetIntArg(args, "--min-side", res >= 1024 ? 640 : 384),
             MaxAspectRatio = GetDoubleArg(args, "--max-aspect", 2.20),
-            ComputeContentHashes = !HasFlag(args, "--no-hash")
+            ComputeContentHashes = !HasFlag(args, "--no-hash"),
+            ComputePerceptualHashes = HasFlag(args, "--near-dupes"),
+            MaxNearDuplicateDistance = GetIntArg(args, "--hamming", 6)
         };
 
         var report = DatasetScanner.Scan(dir, opts);
@@ -69,6 +72,7 @@ public static class Program
                 report.AnimatedOrVideoCount,
                 report.CorruptCount,
                 report.DuplicateCount,
+                report.NearDuplicateCount,
                 report.LowResCount,
                 report.ExtremeAspectCount,
                 report.ImagesWithCaptions,
@@ -88,6 +92,10 @@ public static class Program
         Console.WriteLine($"  Animated / Video    : {report.AnimatedOrVideoCount:N0}");
         Console.WriteLine($"  Corrupt Headers     : {report.CorruptCount:N0}");
         Console.WriteLine($"  Duplicate Hashes    : {report.DuplicateCount:N0}");
+        if (opts.ComputePerceptualHashes)
+        {
+            Console.WriteLine($"  Near-Dupes (dHash)  : {report.NearDuplicateCount:N0} (Hamming <= {opts.MaxNearDuplicateDistance})");
+        }
         Console.WriteLine($"  Low-Res Outliers    : {report.LowResCount:N0} (<{opts.MinShortSide}px)");
         Console.WriteLine($"  Aspect Outliers     : {report.ExtremeAspectCount:N0} (>{opts.MaxAspectRatio:0.0}x)");
         Console.WriteLine($"  Captioned Images    : {report.ImagesWithCaptions:N0} / {report.StaticImageCount:N0}");
@@ -116,7 +124,9 @@ public static class Program
         {
             TargetResolution = res,
             MinShortSide = GetIntArg(args, "--min-side", res >= 1024 ? 640 : 384),
-            MaxAspectRatio = GetDoubleArg(args, "--max-aspect", 2.20)
+            MaxAspectRatio = GetDoubleArg(args, "--max-aspect", 2.20),
+            ComputePerceptualHashes = HasFlag(args, "--near-dupes"),
+            MaxNearDuplicateDistance = GetIntArg(args, "--hamming", 6)
         };
         var report = DatasetScanner.Scan(src, scanOpts);
 
@@ -355,6 +365,35 @@ public static class Program
         return 0;
     }
 
+    private static int RunConvert(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("Usage: lora-forge convert <input.safetensors> <output.safetensors> [--arch sd15|sdxl|ponyxl|flux1] [--alpha 16] [--trigger word] [--no-sidecar]");
+            return 2;
+        }
+
+        double alphaArg = GetDoubleArg(args, "--alpha", -1);
+        var summary = SafeTensorsConverter.ConvertToHaven(new SafeTensorsConversionOptions
+        {
+            InputPath = args[0],
+            OutputPath = args[1],
+            TargetArchitecture = GetStringArg(args, "--arch", ""),
+            OverrideAlpha = alphaArg > 0 ? alphaArg : null,
+            TriggerWord = GetStringArg(args, "--trigger", ""),
+            WriteHavenSidecar = !HasFlag(args, "--no-sidecar")
+        });
+
+        Console.WriteLine($"Converted SafeTensors LoRA for Haven Diffusion ({summary.TargetArchitecture}):");
+        Console.WriteLine($"  Output File         : {summary.OutputPath} ({FormatSize(summary.OutputFileBytes)})");
+        Console.WriteLine($"  Output Tensors      : {summary.TotalOutputTensors:N0} ({summary.RenamedTensors:N0} renamed, {summary.InjectedAlphaScalars:N0} .alpha scalars injected @ alpha={summary.EffectiveAlpha:0.##})");
+        if (!string.IsNullOrEmpty(summary.SidecarPath))
+        {
+            Console.WriteLine($"  Haven Sidecar       : {summary.SidecarPath}");
+        }
+        return 0;
+    }
+
     private static async Task<int> RunHavenCheckAsync(string[] args)
     {
         string url = GetStringArg(args, "--url", "http://127.0.0.1:1234");
@@ -404,12 +443,13 @@ public static class Program
         Console.WriteLine("""
             LoRA Forge — Zero-Bloat Diffusion Dataset Prep, Tag Hygiene, Auto-Caption & Cloud Training CLI (.NET 10)
             Commands:
-              scan        <dir> [--res 512|1024] [--min-side 384] [--max-aspect 2.2] [--no-hash] [--json]
-              prep        <src> <dst> [--trigger word] [--repeats 5] [--res 512] [--flat] [--hardlink] [--dry-run]
+              scan        <dir> [--res 512|1024] [--min-side 384] [--max-aspect 2.2] [--no-hash] [--near-dupes] [--json]
+              prep        <src> <dst> [--trigger word] [--repeats 5] [--res 512] [--flat] [--hardlink] [--near-dupes] [--dry-run]
               caption     <dir> [--endpoint http://127.0.0.1:11434] [--model llava] [--trigger word] [--concurrency 2] [--overwrite]
               tags        <dir> [--top 25] [--prepend word] [--strip "a,b"] [--strip-noise] [--replace "old=new"] [--spaces] [--dry-run]
               emit        <out_dir> [--profile file.loraforge.json] [--name lora_v1] [--arch sd15|sdxl|ponyxl|flux1] [--backend cuda|tpu] [--tpu-type v6e-4]
               inspect     <adapter.safetensors> [--write-sidecar] [--trigger word]
+              convert     <in.safetensors> <out.safetensors> [--arch sd15|sdxl|ponyxl|flux1] [--alpha 16] [--trigger word]
               haven-check [--url http://127.0.0.1:1234]
             """);
     }

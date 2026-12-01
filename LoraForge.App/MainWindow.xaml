@@ -335,7 +335,8 @@
                                     <TextBox x:Name="ScanMinSideBox" Width="70" Text="384" Margin="0,0,16,0"/>
                                     <TextBlock Text="Max Aspect Ratio:" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,0,6,0"/>
                                     <TextBox x:Name="ScanMaxAspectBox" Width="64" Text="2.2" Margin="0,0,16,0"/>
-                                    <CheckBox x:Name="ScanHashCheck" Content="Compute SHA-256 Dedupe" IsChecked="True" Margin="0"/>
+                                    <CheckBox x:Name="ScanHashCheck" Content="SHA-256 Dedupe" IsChecked="True" Margin="0,0,14,0"/>
+                                    <CheckBox x:Name="ScanNearDupeCheck" Content="Near-Dupes (dHash)" IsChecked="False" Margin="0" ToolTip="Compute 64-bit perceptual dHash via Windows WIC to catch resized/re-encoded duplicates (keeps higher-res copy)"/>
                                 </StackPanel>
                             </Grid>
                         </Border>
@@ -401,7 +402,7 @@
                                             <ComboBoxItem Content="All Files"/>
                                             <ComboBoxItem Content="Clean Candidates"/>
                                             <ComboBoxItem Content="Flagged / Outliers"/>
-                                            <ComboBoxItem Content="Duplicates"/>
+                                            <ComboBoxItem Content="Duplicates (Exact / Near)"/>
                                             <ComboBoxItem Content="Uncaptioned Images"/>
                                             <ComboBoxItem Content="Captioned Images"/>
                                         </ComboBox>
@@ -790,11 +791,13 @@
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
                                     <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="Sidecar Trigger Override:" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                <TextBox x:Name="InspectTriggerOverrideBox" Grid.Column="1" Margin="0,0,10,0" ToolTip="Optional comma-separated trigger words to write into Haven .json sidecar"/>
-                                <Button x:Name="WriteSidecarBtn" Grid.Column="2" Content="Write Haven .json Sidecar" Style="{StaticResource SecondaryBtn}" Margin="0,0,8,0" IsEnabled="False" Click="WriteHavenSidecar_Click"/>
-                                <Button x:Name="DeployHavenBtn" Grid.Column="3" Content="Deploy to Haven lora-models..." Style="{StaticResource PrimaryBtn}" IsEnabled="False" Click="DeployToHaven_Click"/>
+                                <TextBlock Grid.Column="0" Text="Trigger Override:" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBox x:Name="InspectTriggerOverrideBox" Grid.Column="1" Margin="0,0,10,0" ToolTip="Optional comma-separated trigger words for Haven sidecar or PEFT conversion"/>
+                                <Button x:Name="ConvertPeftBtn" Grid.Column="2" Content="Convert PEFT -> Haven..." Style="{StaticResource SecondaryBtn}" Margin="0,0,8,0" IsEnabled="False" Click="ConvertPeftToHaven_Click"/>
+                                <Button x:Name="WriteSidecarBtn" Grid.Column="3" Content="Write Haven .json Sidecar" Style="{StaticResource SecondaryBtn}" Margin="0,0,8,0" IsEnabled="False" Click="WriteHavenSidecar_Click"/>
+                                <Button x:Name="DeployHavenBtn" Grid.Column="4" Content="Deploy to Haven lora-models..." Style="{StaticResource PrimaryBtn}" IsEnabled="False" Click="DeployToHaven_Click"/>
                             </Grid>
                         </Border>
 

@@ -19,6 +19,7 @@ public static partial class DatasetPrepEngine
         if (entry.Flags.HasFlag(ExclusionFlags.CorruptHeader)) return false;
         if (entry.Flags.HasFlag(ExclusionFlags.NonStaticMedia)) return false;
         if (!options.IncludeDuplicates && entry.Flags.HasFlag(ExclusionFlags.DuplicateHash)) return false;
+        if (!options.IncludeNearDuplicates && entry.Flags.HasFlag(ExclusionFlags.NearDuplicate)) return false;
         if (!options.IncludeLowResolution && entry.Flags.HasFlag(ExclusionFlags.LowResolution)) return false;
         if (!options.IncludeExtremeAspect && entry.Flags.HasFlag(ExclusionFlags.ExtremeAspectRatio)) return false;
         return true;

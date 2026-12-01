@@ -38,6 +38,8 @@ internal static class TestRunner
             Test("CaptionCuratorAnalyticsAndBulkHygiene", () => TestCaptionCurator(tempRoot));
             Test("ProjectProfileSaveAndLoadRoundTrip", () => TestProjectProfileStore(tempRoot));
             Test("HavenBridgeTelemetryAndSmokeRenderMocked", () => TestHavenBridgeAsync().GetAwaiter().GetResult());
+            Test("SafeTensorsPeftToHavenBinaryConverter", () => TestSafeTensorsConverter(tempRoot));
+            Test("PerceptualDHashNearDuplicateKeepsHigherRes", () => TestPerceptualNearDuplicates(tempRoot));
         }
         finally
         {
@@ -577,6 +579,155 @@ internal static class TestRunner
 
         byte[] got = await HavenBridgeClient.SmokeTestRenderAsync("http://127.0.0.1:1234", "test prompt", "my_lora_v1", 0.85, httpHandler: renderHandler);
         Assert(got.SequenceEqual(expectedPng), "Smoke-test PNG bytes mismatch");
+    }
+
+    private static void TestSafeTensorsConverter(string root)
+    {
+        string inPath = Path.Combine(root, "raw_peft_in.safetensors");
+        string outPath = Path.Combine(root, "converted_haven.safetensors");
+
+        string headerJson = """
+            {
+              "__metadata__": {"ss_network_dim": "16"},
+              "base_model.model.down_blocks.0.attentions.0.transformer_blocks.0.attn2.to_k.lora_A.default.weight": {"dtype":"F16","shape":[16,2048],"data_offsets":[0,64]},
+              "base_model.model.down_blocks.0.attentions.0.transformer_blocks.0.attn2.to_k.lora_B.default.weight": {"dtype":"F16","shape":[640,16],"data_offsets":[64,128]}
+            }
+            """;
+        byte[] hdrBytes = Encoding.UTF8.GetBytes(headerJson);
+        byte[] lenPrefix = new byte[8];
+        BinaryPrimitives.WriteUInt64LittleEndian(lenPrefix, (ulong)hdrBytes.Length);
+
+        byte[] payloadA = Enumerable.Range(0, 64).Select(i => (byte)(i + 1)).ToArray();
+        byte[] payloadB = Enumerable.Range(0, 64).Select(i => (byte)(200 - i)).ToArray();
+        using (var fs = File.Create(inPath))
+        {
+            fs.Write(lenPrefix);
+            fs.Write(hdrBytes);
+            fs.Write(payloadA);
+            fs.Write(payloadB);
+        }
+
+        var summary = SafeTensorsConverter.ConvertToHaven(new SafeTensorsConversionOptions
+        {
+            InputPath = inPath,
+            OutputPath = outPath,
+            OverrideAlpha = 12.0,
+            TriggerWord = "haven_tok",
+            WriteHavenSidecar = true
+        });
+
+        Assert(summary.TargetArchitecture == "sdxl", $"Expected auto-detected sdxl, got {summary.TargetArchitecture}");
+        Assert(summary.RenamedTensors == 2, $"Expected 2 renamed tensors, got {summary.RenamedTensors}");
+        Assert(summary.InjectedAlphaScalars == 1, $"Expected 1 injected alpha scalar, got {summary.InjectedAlphaScalars}");
+        Assert(summary.TotalOutputTensors == 3, $"Expected 3 total output tensors, got {summary.TotalOutputTensors}");
+        Assert(!string.IsNullOrEmpty(summary.SidecarPath) && File.Exists(summary.SidecarPath), "Missing Haven sidecar");
+
+        // Re-inspect converted file: should have 0 compatibility warnings!
+        var inspected = SafeTensorsInspector.Inspect(outPath);
+        Assert(inspected.CompatibilityWarnings.Count == 0,
+            $"Converted file still had warnings: {string.Join("; ", inspected.CompatibilityWarnings)}");
+        Assert(inspected.DetectedArchitecture == "sdxl", "Converted arch mismatch");
+        Assert(inspected.NetworkAlpha == 12.0, $"Converted alpha mismatch: {inspected.NetworkAlpha}");
+        Assert(inspected.Triggers.Contains("haven_tok"), "Converted trigger missing");
+
+        // Verify exact binary integrity of preserved tensor payloads + injected F32 alpha scalar!
+        using var outFs = File.OpenRead(outPath);
+        Span<byte> outLenBuf = stackalloc byte[8];
+        outFs.ReadExactly(outLenBuf);
+        ulong outHdrLen = BinaryPrimitives.ReadUInt64LittleEndian(outLenBuf);
+        Assert(outHdrLen % 8 == 0, "Output SafeTensors header should be 8-byte aligned");
+
+        byte[] outHdrBytes = new byte[outHdrLen];
+        outFs.ReadExactly(outHdrBytes);
+        using var outDoc = JsonDocument.Parse(outHdrBytes);
+
+        string downKey = "unet.down_blocks.0.attentions.0.transformer_blocks.0.attn2.to_k.lora_down.weight";
+        string upKey = "unet.down_blocks.0.attentions.0.transformer_blocks.0.attn2.to_k.lora_up.weight";
+        string alphaKey = "unet.down_blocks.0.attentions.0.transformer_blocks.0.attn2.to_k.alpha";
+        Assert(outDoc.RootElement.TryGetProperty(downKey, out var downEl), "Missing renamed lora_down key");
+        Assert(outDoc.RootElement.TryGetProperty(upKey, out var upEl), "Missing renamed lora_up key");
+        Assert(outDoc.RootElement.TryGetProperty(alphaKey, out var alphaEl), "Missing injected .alpha key");
+
+        long dataBase = 8L + (long)outHdrLen;
+        byte[] gotA = new byte[64];
+        outFs.Position = dataBase + downEl.GetProperty("data_offsets")[0].GetInt64();
+        outFs.ReadExactly(gotA);
+        Assert(gotA.SequenceEqual(payloadA), "lora_down payload bytes corrupted during streaming conversion");
+
+        byte[] gotB = new byte[64];
+        outFs.Position = dataBase + upEl.GetProperty("data_offsets")[0].GetInt64();
+        outFs.ReadExactly(gotB);
+        Assert(gotB.SequenceEqual(payloadB), "lora_up payload bytes corrupted during streaming conversion");
+
+        Span<byte> gotAlpha = stackalloc byte[4];
+        outFs.Position = dataBase + alphaEl.GetProperty("data_offsets")[0].GetInt64();
+        outFs.ReadExactly(gotAlpha);
+        float alphaVal = BinaryPrimitives.ReadSingleLittleEndian(gotAlpha);
+        Assert(Math.Abs(alphaVal - 12.0f) < 0.0001f, $"Injected alpha float mismatch: {alphaVal}");
+    }
+
+    private static void TestPerceptualNearDuplicates(string root)
+    {
+        string ds = Path.Combine(root, "dhash_ds");
+        Directory.CreateDirectory(ds);
+
+        // Create two visually identical gradient BMPs at different resolutions (different SHA-256!) + one inverted image.
+        WriteGradientBmp(Path.Combine(ds, "a_lowres_copy.bmp"), 400, 400, invert: false);
+        WriteGradientBmp(Path.Combine(ds, "z_highres_master.bmp"), 800, 800, invert: false);
+        WriteGradientBmp(Path.Combine(ds, "m_different_scene.bmp"), 600, 600, invert: true);
+
+        var report = DatasetScanner.Scan(ds, new DatasetScanOptions
+        {
+            TargetResolution = 512,
+            MinShortSide = 384,
+            ComputeContentHashes = true,
+            ComputePerceptualHashes = true,
+            MaxNearDuplicateDistance = 4
+        });
+
+        Assert(report.DuplicateCount == 0, $"Expected 0 exact SHA-256 duplicates, got {report.DuplicateCount}");
+        Assert(report.NearDuplicateCount == 1, $"Expected 1 perceptual near-duplicate, got {report.NearDuplicateCount}");
+        Assert(report.CuratedCleanCount == 2, $"Expected 2 clean images, got {report.CuratedCleanCount}");
+
+        var lowResCopy = report.Entries.Single(e => e.RelativePath == "a_lowres_copy.bmp");
+        var highResMaster = report.Entries.Single(e => e.RelativePath == "z_highres_master.bmp");
+        Assert(highResMaster.IsCleanCuratedCandidate, "Higher-res master must remain clean primary");
+        Assert(lowResCopy.Flags.HasFlag(ExclusionFlags.NearDuplicate), "Lower-res copy must be flagged NearDuplicate");
+        Assert(lowResCopy.NearDuplicateOf == "z_highres_master.bmp", $"Unexpected NearDuplicateOf: {lowResCopy.NearDuplicateOf}");
+    }
+
+    private static void WriteGradientBmp(string path, int w, int h, bool invert)
+    {
+        int stride = ((w * 3 + 3) / 4) * 4;
+        int pixelBytes = stride * h;
+        byte[] buf = new byte[54 + pixelBytes];
+        buf[0] = (byte)'B';
+        buf[1] = (byte)'M';
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(2, 4), buf.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(10, 4), 54);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(14, 4), 40);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(18, 4), w);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(22, 4), h);
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(26, 2), 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(28, 2), 24);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(34, 4), pixelBytes);
+
+        for (int y = 0; y < h; y++)
+        {
+            int rowOff = 54 + y * stride;
+            for (int x = 0; x < w; x++)
+            {
+                double nx = (double)x / Math.Max(1, w - 1);
+                double ny = (double)y / Math.Max(1, h - 1);
+                double val = 0.65 * nx + 0.35 * (ny * ny);
+                if (invert) val = 1.0 - val;
+                byte lum = (byte)Math.Clamp((int)(val * 255.0), 0, 255);
+                buf[rowOff + x * 3] = lum;
+                buf[rowOff + x * 3 + 1] = lum;
+                buf[rowOff + x * 3 + 2] = lum;
+            }
+        }
+        File.WriteAllBytes(path, buf);
     }
 
     private static void WriteMockSafeTensors(string path, string headerJson, int payloadBytes)

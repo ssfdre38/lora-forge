@@ -23,7 +23,8 @@ public static class DatasetScanner
         string rootDirectory,
         DatasetScanOptions? options = null,
         IProgress<int>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<string, ulong?>? perceptualHashProvider = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(rootDirectory);
         string fullRoot = Path.GetFullPath(rootDirectory);
@@ -33,6 +34,8 @@ public static class DatasetScanner
         }
 
         options ??= new DatasetScanOptions();
+        Func<string, ulong?> hashFunc = perceptualHashProvider ?? PerceptualHasher.TryComputeDHash64;
+
         var allPaths = Directory.EnumerateFiles(fullRoot, "*", SearchOption.AllDirectories).ToArray();
         var captionFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -53,7 +56,7 @@ public static class DatasetScanner
             CancellationToken = ct
         }, i =>
         {
-            rawEntries[i] = InspectSingleFile(fullRoot, allPaths[i], captionFiles, options);
+            rawEntries[i] = InspectSingleFile(fullRoot, allPaths[i], captionFiles, options, hashFunc);
             int current = Interlocked.Increment(ref completed);
             if (progress is not null && (current % 250 == 0 || current == allPaths.Length))
             {
@@ -61,28 +64,60 @@ public static class DatasetScanner
             }
         });
 
-        // Deterministic duplicate pass ordered by relative path so the first copy stays primary.
+        // Pass 1: Deterministic exact SHA-256 deduplication ordered by relative path.
         var seenHashes = new Dictionary<string, string>(StringComparer.Ordinal);
-        var entries = new List<MediaEntry>(rawEntries.Length);
+        var ordered = rawEntries.OrderBy(e => e.RelativePath, StringComparer.OrdinalIgnoreCase).ToArray();
+
+        for (int i = 0; i < ordered.Length; i++)
+        {
+            MediaEntry item = ordered[i];
+            if (item.Kind == MediaKind.StaticImage && !string.IsNullOrEmpty(item.Sha256))
+            {
+                if (!seenHashes.TryAdd(item.Sha256, item.RelativePath))
+                {
+                    ordered[i] = item with { Flags = item.Flags | ExclusionFlags.DuplicateHash };
+                }
+            }
+        }
+
+        // Pass 2: Perceptual dHash near-duplicate pass ordered by highest resolution first so the sharpest copy stays primary.
+        if (options.ComputePerceptualHashes)
+        {
+            var nearIndex = new PerceptualHasher.NearDuplicateIndex(options.MaxNearDuplicateDistance);
+            var byQualityIndices = Enumerable.Range(0, ordered.Length)
+                .Where(i => ordered[i].Kind == MediaKind.StaticImage &&
+                            ordered[i].PerceptualHash.HasValue &&
+                            !ordered[i].Flags.HasFlag(ExclusionFlags.DuplicateHash))
+                .OrderByDescending(i => (long)ordered[i].Width * ordered[i].Height)
+                .ThenByDescending(i => ordered[i].SizeBytes)
+                .ThenBy(i => ordered[i].RelativePath, StringComparer.OrdinalIgnoreCase);
+
+            foreach (int i in byQualityIndices)
+            {
+                MediaEntry item = ordered[i];
+                string? primary = nearIndex.FindMatchOrInsert(item.PerceptualHash!.Value, item.RelativePath);
+                if (primary is not null)
+                {
+                    ordered[i] = item with
+                    {
+                        Flags = item.Flags | ExclusionFlags.NearDuplicate,
+                        NearDuplicateOf = primary
+                    };
+                }
+            }
+        }
+
+        var entries = new List<MediaEntry>(ordered.Length);
         var extCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var bucketCounts = new Dictionary<string, int>(StringComparer.Ordinal);
         var subfolderCleanCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
         int staticCount = 0, cleanCount = 0, animCount = 0, corruptCount = 0;
-        int dupCount = 0, lowResCount = 0, aspectCount = 0, captionSidecars = 0, withCaptions = 0;
+        int dupCount = 0, nearDupCount = 0, lowResCount = 0, aspectCount = 0, captionSidecars = 0, withCaptions = 0;
         long totalBytes = 0, cleanBytes = 0;
 
-        foreach (MediaEntry item in rawEntries.OrderBy(e => e.RelativePath, StringComparer.OrdinalIgnoreCase))
+        foreach (MediaEntry resolved in ordered)
         {
-            MediaEntry resolved = item;
-            if (resolved.Kind == MediaKind.StaticImage && !string.IsNullOrEmpty(resolved.Sha256))
-            {
-                if (!seenHashes.TryAdd(resolved.Sha256, resolved.RelativePath))
-                {
-                    resolved = resolved with { Flags = resolved.Flags | ExclusionFlags.DuplicateHash };
-                }
-            }
-
             entries.Add(resolved);
             totalBytes += resolved.SizeBytes;
 
@@ -95,6 +130,7 @@ public static class DatasetScanner
                     staticCount++;
                     if (resolved.HasCaption) withCaptions++;
                     if (resolved.Flags.HasFlag(ExclusionFlags.DuplicateHash)) dupCount++;
+                    if (resolved.Flags.HasFlag(ExclusionFlags.NearDuplicate)) nearDupCount++;
                     if (resolved.Flags.HasFlag(ExclusionFlags.LowResolution)) lowResCount++;
                     if (resolved.Flags.HasFlag(ExclusionFlags.ExtremeAspectRatio)) aspectCount++;
                     if (resolved.IsCleanCuratedCandidate)
@@ -131,6 +167,7 @@ public static class DatasetScanner
             AnimatedOrVideoCount = animCount,
             CorruptCount = corruptCount,
             DuplicateCount = dupCount,
+            NearDuplicateCount = nearDupCount,
             LowResCount = lowResCount,
             ExtremeAspectCount = aspectCount,
             CaptionSidecarCount = captionSidecars,
@@ -169,7 +206,8 @@ public static class DatasetScanner
         string fullRoot,
         string filePath,
         HashSet<string> captionFiles,
-        DatasetScanOptions options)
+        DatasetScanOptions options,
+        Func<string, ulong?> perceptualHashProvider)
     {
         var fi = new FileInfo(filePath);
         string relPath = Path.GetRelativePath(fullRoot, filePath);
@@ -221,6 +259,7 @@ public static class DatasetScanner
 
         string? bucket = null;
         string? sha256 = null;
+        ulong? dHash = null;
         bool hasCaption = false;
         string? captionPreview = null;
 
@@ -244,6 +283,11 @@ public static class DatasetScanner
             if (options.ComputeContentHashes)
             {
                 sha256 = ImageHeaderParser.ComputeSha256Hex(filePath);
+            }
+
+            if (options.ComputePerceptualHashes)
+            {
+                dHash = perceptualHashProvider(filePath);
             }
 
             string txtSidecar = Path.ChangeExtension(filePath, ".txt");
@@ -271,6 +315,7 @@ public static class DatasetScanner
             Width = probe.Width,
             Height = probe.Height,
             Sha256 = sha256,
+            PerceptualHash = dHash,
             HasCaption = hasCaption,
             CaptionPreview = captionPreview,
             BucketLabel = bucket,
