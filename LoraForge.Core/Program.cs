@@ -30,6 +30,7 @@ public static class Program
                 "video-caption" => RunVideoCaptionAsync(rest).GetAwaiter().GetResult(),
                 "tags" => RunTags(rest),
                 "emit" => RunEmit(rest),
+                "train-cpu" => RunTrainCpuAsync(rest).GetAwaiter().GetResult(),
                 "inspect" => RunInspect(rest),
                 "convert" => RunConvert(rest),
                 "haven-check" => RunHavenCheckAsync(rest).GetAwaiter().GetResult(),
@@ -382,9 +383,12 @@ public static class Program
                 _ => BaseModelArch.Sdxl
             };
 
-            ComputeTarget backend = GetStringArg(args, "--backend", "cuda").Equals("tpu", StringComparison.OrdinalIgnoreCase)
-                ? ComputeTarget.CloudTpuXla
-                : ComputeTarget.CudaSdScripts;
+            ComputeTarget backend = GetStringArg(args, "--backend", "cuda").ToLowerInvariant() switch
+            {
+                "tpu" or "xla" => ComputeTarget.CloudTpuXla,
+                "cpu" or "local" or "local-cpu" => ComputeTarget.LocalCpu,
+                _ => ComputeTarget.CudaSdScripts
+            };
 
             var defaults = TrainingConfigEmitter.CreateDefaultProfile(
                 arch,
@@ -636,6 +640,67 @@ public static class Program
         return summary.FailedCount > 0 && summary.CaptionedCount == 0 ? 1 : 0;
     }
 
+    private static async Task<int> RunTrainCpuAsync(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: lora-forge train-cpu <work_dir> --data <dataset_dir> [--arch sd15|sdxl|ponyxl|flux1|wan21|wan22|ltx2] [--name lora_v1] [--trigger word] [--base-model id_or_safetensors] [--res 512] [--rank 16] [--alpha 16] [--epochs 1] [--max-steps 0] [--max-samples 0] [--threads 0]");
+            return 2;
+        }
+
+        string workDir = args[0];
+        string dataDir = GetStringArg(args, "--data", "");
+        if (string.IsNullOrWhiteSpace(dataDir))
+        {
+            Console.Error.WriteLine("Missing required --data <dataset_dir> argument.");
+            return 2;
+        }
+
+        BaseModelArch arch = GetStringArg(args, "--arch", "sd15").ToLowerInvariant() switch
+        {
+            "sdxl" => BaseModelArch.Sdxl,
+            "pony" or "ponyxl" => BaseModelArch.PonyXl,
+            "flux" or "flux1" => BaseModelArch.Flux1,
+            "wan21" or "wan2.1" or "wan" => BaseModelArch.Wan21,
+            "wan22" or "wan2.2" => BaseModelArch.Wan22,
+            "ltx" or "ltx2" => BaseModelArch.Ltx2,
+            _ => BaseModelArch.Sd15
+        };
+
+        var defaults = TrainingConfigEmitter.CreateDefaultProfile(
+            arch,
+            ComputeTarget.LocalCpu,
+            GetStringArg(args, "--name", "lora_cpu_v1"),
+            GetStringArg(args, "--trigger", "concept_style"));
+
+        var profile = defaults with
+        {
+            BaseModelId = GetStringArg(args, "--base-model", defaults.BaseModelId),
+            Epochs = GetIntArg(args, "--epochs", 1),
+            BatchSize = GetIntArg(args, "--batch", defaults.BatchSize),
+            GradientAccumulation = GetIntArg(args, "--grad-accum", defaults.GradientAccumulation),
+            Resolution = GetIntArg(args, "--res", defaults.Resolution),
+            NetworkDim = GetIntArg(args, "--rank", defaults.NetworkDim),
+            NetworkAlpha = GetIntArg(args, "--alpha", defaults.NetworkAlpha),
+            UnetLearningRate = GetDoubleArg(args, "--lr", defaults.UnetLearningRate),
+            VideoFps = GetIntArg(args, "--fps", defaults.VideoFps),
+            VideoFrameCount = GetIntArg(args, "--frames", defaults.VideoFrameCount)
+        };
+
+        var log = new Progress<string>(line => Console.WriteLine(line));
+        var res = await LocalCpuTrainer.RunTrainingAsync(
+            profile,
+            workDir,
+            dataDir,
+            maxSteps: GetIntArg(args, "--max-steps", 0),
+            maxSamples: GetIntArg(args, "--max-samples", 0),
+            threads: GetIntArg(args, "--threads", 0),
+            log: log).ConfigureAwait(false);
+
+        Console.WriteLine($"Local CPU Training finished (exit {res.ExitCode}, elapsed {res.Elapsed:hh\\:mm\\:ss}): {(res.OutputExists ? res.ExpectedOutputSafeTensors : "no adapter saved")}");
+        return res.ExitCode;
+    }
+
     private static int UnknownCommand(string cmd)
     {
         Console.Error.WriteLine($"Unknown command '{cmd}'. Run --help for usage.");
@@ -655,7 +720,8 @@ public static class Program
               video-prep  <src> <dst> [--trigger word] [--width 832] [--height 480] [--fps 16] [--frames 49] [--no-transcode] [--dry-run]
               video-caption <dir> [--engine wd14|vlm] [--keyframes 3] [--trigger word] [--threshold 0.35] [--overwrite]
               tags        <dir> [--top 25] [--prepend word] [--strip "a,b"] [--strip-noise] [--replace "old=new"] [--spaces] [--dry-run]
-              emit        <out_dir> [--profile file.loraforge.json] [--name lora_v1] [--arch sd15|sdxl|ponyxl|flux1|wan21|wan22|ltx2] [--backend cuda|tpu] [--fps 16] [--frames 49] [--tpu-type v6e-4]
+              emit        <out_dir> [--profile file.loraforge.json] [--name lora_v1] [--arch sd15|sdxl|ponyxl|flux1|wan21|wan22|ltx2] [--backend cuda|tpu|cpu] [--fps 16] [--frames 49] [--tpu-type v6e-4]
+              train-cpu   <work_dir> --data <dataset_dir> [--arch sd15|sdxl|ponyxl|flux1|wan21|wan22|ltx2] [--name lora_v1] [--trigger word] [--base-model id_or_path] [--max-steps 10] [--threads 0]
               inspect     <adapter.safetensors> [--write-sidecar] [--trigger word]
               convert     <in.safetensors> <out.safetensors> [--arch sd15|sdxl|ponyxl|flux1] [--alpha 16] [--trigger word]
               haven-check [--url http://127.0.0.1:1234]

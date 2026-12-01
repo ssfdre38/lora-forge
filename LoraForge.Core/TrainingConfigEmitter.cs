@@ -105,6 +105,7 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
     {
         ArchSpec spec = ArchTable[arch];
         bool isVideo = IsVideoArchitecture(arch);
+        bool isCpu = backend == ComputeTarget.LocalCpu;
         return new TrainingProfile
         {
             ProjectName = projectName,
@@ -112,13 +113,13 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
             Architecture = arch,
             Backend = backend,
             BaseModelId = spec.DefaultModelId,
-            Resolution = spec.DefaultResolution,
+            Resolution = isCpu && !isVideo && spec.DefaultResolution > 768 ? 768 : spec.DefaultResolution,
             VideoFps = arch == BaseModelArch.Wan21 ? 16 : 24,
-            VideoFrameCount = 49,
-            BatchSize = isVideo ? 1 : 4,
-            GradientAccumulation = isVideo ? 2 : 1,
+            VideoFrameCount = isCpu ? 17 : 49,
+            BatchSize = (isVideo || isCpu) ? 1 : 4,
+            GradientAccumulation = (isVideo || isCpu) ? 2 : 1,
             MixedPrecision = arch == BaseModelArch.Sd15 && backend == ComputeTarget.CudaSdScripts ? "fp16" : "bf16",
-            NetworkDim = (arch == BaseModelArch.Flux1 || isVideo) ? 16 : 32,
+            NetworkDim = (arch == BaseModelArch.Flux1 || isVideo || isCpu) ? 16 : 32,
             NetworkAlpha = 16
         };
     }
@@ -215,9 +216,13 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
         double rankFactor = profile.NetworkDim > 32 ? (profile.NetworkDim - 32) * 0.04 : 0.0;
         double estVram = Math.Round(spec.BaseVramGb + batchPenalty + rankFactor, 1);
 
-        Dictionary<string, string> files = profile.Backend == ComputeTarget.CudaSdScripts
-            ? EmitCudaBundle(profile, spec, totalSteps, estVram)
-            : EmitCloudTpuBundle(profile, spec, totalSteps, estVram, replicas);
+        Dictionary<string, string> files = profile.Backend switch
+        {
+            ComputeTarget.CudaSdScripts => EmitCudaBundle(profile, spec, totalSteps, estVram),
+            ComputeTarget.CloudTpuXla => EmitCloudTpuBundle(profile, spec, totalSteps, estVram, replicas),
+            ComputeTarget.LocalCpu => EmitLocalCpuBundle(profile, spec, totalSteps, estVram),
+            _ => EmitCudaBundle(profile, spec, totalSteps, estVram)
+        };
 
         if (profile.EmitCloudAutoCaptioner)
         {
@@ -1598,6 +1603,713 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
 
             if __name__ == "__main__":
                 xmp.spawn(train_worker, args=())
+            """;
+    }
+
+    private static Dictionary<string, string> EmitLocalCpuBundle(TrainingProfile p, ArchSpec spec, int totalSteps, double estRamGb)
+    {
+        string baseModel = string.IsNullOrWhiteSpace(p.BaseModelId) ? spec.DefaultModelId : p.BaseModelId;
+        string safeProject = DatasetPrepEngine.SanitizeFolderToken(p.ProjectName);
+        int warmup = Math.Min(p.WarmupSteps, Math.Max(10, totalSteps / 10));
+        bool isVideo = IsVideoArchitecture(p.Architecture);
+        string scriptName = isVideo ? "train_video_lora_cpu.py" : "train_lora_cpu.py";
+
+        string pyScript = isVideo
+            ? EmitLocalCpuVideoScript(p, spec, baseModel, safeProject, warmup)
+            : EmitLocalCpuImageScript(p, spec, baseModel, safeProject, warmup);
+
+        string extraVideoPkgs = isVideo ? " imageio[ffmpeg] av" : "";
+        string runPs1 = $$"""
+            # LoRA Forge — Local CPU Baseline Training Runner ({{spec.DisplayName}})
+            # Zero GPU / TPU / NPU required. Uses isolated private venv under %LOCALAPPDATA%\LoraForge\train-cpu-venv.
+            param(
+              [string]$DataDir = "./train",
+              [int]$MaxSteps = 0,
+              [int]$Threads = 0
+            )
+            $ErrorActionPreference = "Stop"
+            $VenvDir = Join-Path $env:LOCALAPPDATA "LoraForge\train-cpu-venv"
+            $Py = Join-Path $VenvDir "Scripts\python.exe"
+            $Pip = Join-Path $VenvDir "Scripts\pip.exe"
+
+            if (-not (Test-Path $Py)) {
+              Write-Host "[LoRA Forge CPU] Creating isolated PyTorch CPU venv at $VenvDir..."
+              python -m venv $VenvDir
+            }
+            & $Py -c "import torch, diffusers, peft, transformers, safetensors, PIL" 2>$null
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "[LoRA Forge CPU] Installing PyTorch CPU + diffusers/peft into isolated venv..."
+              & $Pip install --disable-pip-version-check torch --index-url https://download.pytorch.org/whl/cpu
+              & $Pip install --disable-pip-version-check diffusers peft transformers accelerate safetensors pillow sentencepiece{{extraVideoPkgs}}
+            }
+
+            $argsList = @("./{{scriptName}}", "--data-dir", $DataDir)
+            if ($MaxSteps -gt 0) { $argsList += @("--max-steps", "$MaxSteps") }
+            if ($Threads -gt 0) { $argsList += @("--threads", "$Threads") }
+            & $Py @argsList
+            """;
+
+        string runSh = $$"""
+            #!/usr/bin/env bash
+            set -euo pipefail
+
+            # LoRA Forge — Local CPU Baseline Training Runner ({{spec.DisplayName}})
+            DATA_DIR="${1:-./train}"
+            VENV_DIR="${HOME}/.local/share/lora-forge/train-cpu-venv"
+            PY="$VENV_DIR/bin/python"
+            PIP="$VENV_DIR/bin/pip"
+
+            if [ ! -x "$PY" ]; then
+              echo "[LoRA Forge CPU] Creating isolated PyTorch CPU venv at $VENV_DIR..."
+              python3 -m venv "$VENV_DIR"
+            fi
+            if ! "$PY" -c "import torch, diffusers, peft, transformers, safetensors, PIL" >/dev/null 2>&1; then
+              "$PIP" install --disable-pip-version-check torch --index-url https://download.pytorch.org/whl/cpu
+              "$PIP" install --disable-pip-version-check diffusers peft transformers accelerate safetensors pillow sentencepiece{{extraVideoPkgs}}
+            fi
+
+            "$PY" "./{{scriptName}}" --data-dir "$DATA_DIR"
+            """;
+
+        string readme = $"""
+            LoRA Forge — Local CPU Baseline Training Guide ({spec.DisplayName})
+            Project        : {safeProject}
+            Trigger Token  : {p.TriggerWord}
+            Base Model     : {baseModel} (accepts Hugging Face repo ID OR local .safetensors checkpoint path)
+            Target Res     : {(isVideo ? $"{p.Resolution}p @ {p.VideoFps}fps ({p.VideoFrameCount} frames)" : $"{p.Resolution}x{p.Resolution}")}
+            Total Steps    : {totalSteps:N0} ({p.Epochs} epochs @ batch {p.BatchSize} x accum {p.GradientAccumulation})
+            Est. Sys RAM   : ~{Math.Max(8.0, estRamGb):0.0} GB RAM (two-phase pre-cache frees VAE & text encoders before UNet/DiT training)
+
+            Why this works cleanly on CPU-only boxes:
+            - Phase 1 pre-caches ALL VAE latents + text embeddings to ./cache_cpu/ once, then unloads VAE & CLIP/T5 from RAM.
+            - Phase 2 trains LoRA weights in oneDNN/AVX2 bf16 autocast tuned to physical CPU cores (no hyperthread GEMM thrashing).
+            - Exports the exact same Haven Diffusion / stable-diffusion.cpp-native .safetensors + .json sidecar as GPU/TPU runs.
+
+            Quick Start (Windows PowerShell):
+              .\run_cpu.ps1 -DataDir "D:\path\to\captioned_dataset" -MaxSteps 10   # fast 10-step baseline verification
+              .\run_cpu.ps1 -DataDir "D:\path\to\captioned_dataset"                # full training run
+            """;
+
+        return new Dictionary<string, string>
+        {
+            [scriptName] = pyScript,
+            ["run_cpu.ps1"] = runPs1,
+            ["run_cpu.sh"] = runSh,
+            ["README_RUN.txt"] = readme
+        };
+    }
+
+    private static string EmitLocalCpuImageScript(TrainingProfile p, ArchSpec spec, string baseModel, string safeProject, int warmup)
+    {
+        string archKind = p.Architecture switch
+        {
+            BaseModelArch.Sdxl => "sdxl",
+            BaseModelArch.PonyXl => "ponyxl",
+            BaseModelArch.Flux1 => "flux1",
+            _ => "sd15"
+        };
+        string rootPrefix = p.Architecture == BaseModelArch.Flux1 ? "transformer" : "unet";
+        string safeBase = baseModel.Replace("\\", "\\\\").Replace("\"", "\\\"");
+        string safeTrig = p.TriggerWord.Replace("\"", "\\\"");
+
+        return $$"""
+            #!/usr/bin/env python3
+            '''
+            LoRA Forge — Local CPU Baseline LoRA Trainer ({{spec.DisplayName}})
+            Zero GPU / TPU / NPU required. Uses two-phase latent + text-embedding disk pre-caching so
+            VAE and text encoders are completely freed from RAM before UNet/DiT LoRA optimization begins.
+            Exports Haven Diffusion / stable-diffusion.cpp-native .safetensors ({{rootPrefix}}.*.lora_down/up + .alpha).
+            '''
+            import argparse
+            import gc
+            import hashlib
+            import json
+            import math
+            import os
+            import shutil
+            import time
+            from pathlib import Path
+
+            import numpy as np
+            import torch
+            import torch.nn.functional as F
+            from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
+            from PIL import Image, ImageOps
+            from safetensors.torch import save_file
+
+            IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+            ARCH_KIND = "{{archKind}}"
+            ROOT_PREFIX = "{{rootPrefix}}"
+            DEFAULT_MODEL_ID = "{{safeBase}}"
+            PROJECT_NAME = "{{safeProject}}"
+            TRIGGER_WORD = "{{safeTrig}}"
+            RESOLUTION = {{p.Resolution}}
+            BATCH_SIZE = {{Math.Max(1, p.BatchSize)}}
+            GRAD_ACCUM = {{Math.Max(1, p.GradientAccumulation)}}
+            EPOCHS = {{Math.Max(1, p.Epochs)}}
+            LR = {{p.UnetLearningRate.ToString("G", CultureInfo.InvariantCulture)}}
+            WARMUP_STEPS = {{warmup}}
+            LORA_RANK = {{p.NetworkDim}}
+            LORA_ALPHA = {{p.NetworkAlpha}}
+            SAVE_EVERY_N_EPOCHS = 2
+            CLIP_HIDDEN_INDEX = {{(p.Architecture == BaseModelArch.PonyXl ? -3 : -2)}}
+
+            {{SharedHavenLoraExportPython}}
+
+
+            def configure_cpu_runtime(requested_threads: int):
+                logical = os.cpu_count() or 4
+                physical_est = max(1, logical // 2) if logical >= 4 else logical
+                threads = requested_threads if requested_threads > 0 else physical_est
+                torch.set_num_threads(threads)
+                try:
+                    torch.set_num_interop_threads(max(1, min(2, threads // 2)))
+                except RuntimeError:
+                    pass
+                print(f"[CPU-TRAIN] PyTorch {torch.__version__} | arch={ARCH_KIND} | threads={threads} (logical={logical})", flush=True)
+
+
+            def discover_samples(data_dir: Path, max_samples: int) -> list[tuple[Path, str]]:
+                items: list[tuple[Path, str]] = []
+                meta_candidates = [data_dir / "metadata.jsonl", data_dir.parent / "metadata.jsonl"]
+                for mf in meta_candidates:
+                    if mf.exists():
+                        base = mf.parent
+                        for line in mf.read_text(encoding="utf-8").splitlines():
+                            if not line.strip():
+                                continue
+                            row = json.loads(line)
+                            fn = row.get("file_name", "")
+                            cand = base / fn
+                            if not cand.exists():
+                                cand = data_dir / fn
+                            if cand.exists() and cand.suffix.lower() in IMAGE_EXTS:
+                                items.append((cand, (row.get("text") or TRIGGER_WORD).strip()))
+                        if items:
+                            break
+
+                if not items:
+                    for p in sorted(data_dir.rglob("*")):
+                        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+                            continue
+                        txt = p.with_suffix(".txt")
+                        cap = txt.read_text(encoding="utf-8").strip() if txt.exists() else TRIGGER_WORD
+                        items.append((p, cap or TRIGGER_WORD))
+
+                if max_samples > 0:
+                    items = items[:max_samples]
+                return items
+
+
+            def load_pixel_tensor(img_path: Path, res: int) -> torch.Tensor:
+                with Image.open(img_path) as raw:
+                    img = ImageOps.exif_transpose(raw).convert("RGB")
+                    img = ImageOps.fit(img, (res, res), method=Image.BICUBIC)
+                    arr = np.asarray(img, dtype=np.float32) / 127.5 - 1.0
+                    return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
+
+
+            def pack_flux_latents(latents: torch.Tensor) -> torch.Tensor:
+                b, c, h, w = latents.shape
+                latents = latents.view(b, c, h // 2, 2, w // 2, 2)
+                return latents.permute(0, 2, 4, 1, 3, 5).reshape(b, (h // 2) * (w // 2), c * 4)
+
+
+            def prepare_flux_img_ids(height: int, width: int, dtype) -> torch.Tensor:
+                ids = torch.zeros(height // 2, width // 2, 3, dtype=dtype)
+                ids[..., 1] = torch.arange(height // 2, dtype=dtype)[:, None]
+                ids[..., 2] = torch.arange(width // 2, dtype=dtype)[None, :]
+                return ids.reshape((height // 2) * (width // 2), 3)
+
+
+            def build_metadata(model_id: str, global_step: int) -> dict:
+                return {
+                    "modelspec.title": PROJECT_NAME,
+                    "modelspec.architecture": "{{spec.ModelSpecArch}}",
+                    "modelspec.trigger_phrase": TRIGGER_WORD,
+                    "modelspec.resolution": f"{RESOLUTION}x{RESOLUTION}",
+                    "ss_output_name": PROJECT_NAME,
+                    "ss_sd_model_name": model_id,
+                    "ss_base_model_version": "{{spec.HavenBaseModel}}",
+                    "ss_network_dim": str(LORA_RANK),
+                    "ss_network_alpha": str(LORA_ALPHA),
+                    "ss_steps": str(global_step),
+                    "ss_optimizer": "AdamW (Local CPU)",
+                }
+
+
+            def lr_lambda(step: int, total_steps: int) -> float:
+                if step < WARMUP_STEPS:
+                    return float(step + 1) / float(max(1, WARMUP_STEPS))
+                progress = float(step - WARMUP_STEPS) / float(max(1, total_steps - WARMUP_STEPS))
+                return max(0.05, 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
+
+
+            def precache_dataset(samples: list[tuple[Path, str]], model_id: str, cache_dir: Path, res: int) -> list[Path]:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                needed = []
+                cache_files = []
+                for img_path, caption in samples:
+                    sig = hashlib.sha256(f"{ARCH_KIND}|{model_id}|{res}|{img_path.resolve()}|{caption}".encode("utf-8")).hexdigest()[:20]
+                    cf = cache_dir / f"{sig}.pt"
+                    cache_files.append(cf)
+                    if not cf.exists():
+                        needed.append((img_path, caption, cf))
+
+                if not needed:
+                    print(f"[CPU-TRAIN] Phase 1 Cache: all {len(cache_files)} samples already cached in {cache_dir}", flush=True)
+                    return cache_files
+
+                print(f"[CPU-TRAIN] Phase 1 Cache: encoding {len(needed)}/{len(cache_files)} samples (VAE + text encoder)...", flush=True)
+                is_single_file = os.path.isfile(model_id) and model_id.lower().endswith(".safetensors")
+
+                if ARCH_KIND in ("sdxl", "ponyxl"):
+                    from diffusers import StableDiffusionXLPipeline
+                    pipe = (
+                        StableDiffusionXLPipeline.from_single_file(model_id, torch_dtype=torch.float32)
+                        if is_single_file
+                        else StableDiffusionXLPipeline.from_pretrained(model_id, torch_dtype=torch.float32)
+                    )
+                    vae, tok1, tok2, te1, te2 = pipe.vae.eval(), pipe.tokenizer, pipe.tokenizer_2, pipe.text_encoder.eval(), pipe.text_encoder_2.eval()
+                    del pipe.unet
+                    gc.collect()
+                    scale = getattr(vae.config, "scaling_factor", 0.13025)
+
+                    with torch.no_grad():
+                        for idx, (img_path, caption, cf) in enumerate(needed, 1):
+                            pix = load_pixel_tensor(img_path, res)
+                            lat = (vae.encode(pix).latent_dist.sample() * scale).to(torch.bfloat16)
+                            i1 = tok1(caption, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids
+                            i2 = tok2(caption, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids
+                            o1 = te1(i1, output_hidden_states=True).hidden_states[CLIP_HIDDEN_INDEX]
+                            o2_full = te2(i2, output_hidden_states=True)
+                            o2 = o2_full.hidden_states[CLIP_HIDDEN_INDEX]
+                            prompt_emb = torch.cat([o1, o2], dim=-1).to(torch.bfloat16)
+                            pooled = o2_full[0].to(torch.bfloat16)
+                            torch.save({"latents": lat[0], "prompt_embeds": prompt_emb[0], "pooled": pooled[0]}, cf)
+                            if idx % 10 == 0 or idx == len(needed):
+                                print(f"[CPU-TRAIN] Cached {idx}/{len(needed)} samples", flush=True)
+                    del vae, te1, te2, pipe
+                elif ARCH_KIND == "flux1":
+                    from diffusers import AutoencoderKL
+                    from transformers import CLIPTextModel, CLIPTokenizer, T5EncoderModel, T5TokenizerFast
+                    vae = AutoencoderKL.from_pretrained(model_id, subfolder="vae", torch_dtype=torch.float32).eval()
+                    ctok = CLIPTokenizer.from_pretrained(model_id, subfolder="tokenizer")
+                    ttok = T5TokenizerFast.from_pretrained(model_id, subfolder="tokenizer_2")
+                    cenc = CLIPTextModel.from_pretrained(model_id, subfolder="text_encoder", torch_dtype=torch.bfloat16).eval()
+                    tenc = T5EncoderModel.from_pretrained(model_id, subfolder="text_encoder_2", torch_dtype=torch.bfloat16).eval()
+                    shift = getattr(vae.config, "shift_factor", 0.0) or 0.0
+                    scale = getattr(vae.config, "scaling_factor", 0.3611)
+                    with torch.no_grad():
+                        for idx, (img_path, caption, cf) in enumerate(needed, 1):
+                            pix = load_pixel_tensor(img_path, res)
+                            lat = ((vae.encode(pix).latent_dist.sample() - shift) * scale).to(torch.bfloat16)
+                            ci = ctok(caption, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids
+                            ti = ttok(caption, truncation=True, padding="max_length", max_length=256, return_tensors="pt").input_ids
+                            pooled = cenc(ci).pooler_output.to(torch.bfloat16)
+                            prompt_emb = tenc(ti)[0].to(torch.bfloat16)
+                            torch.save({"latents": lat[0], "prompt_embeds": prompt_emb[0], "pooled": pooled[0]}, cf)
+                            if idx % 10 == 0 or idx == len(needed):
+                                print(f"[CPU-TRAIN] Cached {idx}/{len(needed)} samples", flush=True)
+                    del vae, cenc, tenc
+                else:
+                    from diffusers import StableDiffusionPipeline
+                    pipe = (
+                        StableDiffusionPipeline.from_single_file(model_id, torch_dtype=torch.float32)
+                        if is_single_file
+                        else StableDiffusionPipeline.from_pretrained(model_id, torch_dtype=torch.float32)
+                    )
+                    vae, tok, te = pipe.vae.eval(), pipe.tokenizer, pipe.text_encoder.eval()
+                    del pipe.unet
+                    gc.collect()
+                    scale = getattr(vae.config, "scaling_factor", 0.18215)
+                    with torch.no_grad():
+                        for idx, (img_path, caption, cf) in enumerate(needed, 1):
+                            pix = load_pixel_tensor(img_path, res)
+                            lat = (vae.encode(pix).latent_dist.sample() * scale).to(torch.bfloat16)
+                            ids = tok(caption, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids
+                            emb = te(ids)[0].to(torch.bfloat16)
+                            torch.save({"latents": lat[0], "prompt_embeds": emb[0]}, cf)
+                            if idx % 10 == 0 or idx == len(needed):
+                                print(f"[CPU-TRAIN] Cached {idx}/{len(needed)} samples", flush=True)
+                    del vae, te, pipe
+
+                gc.collect()
+                print("[CPU-TRAIN] Phase 1 Complete: VAE & text encoders unloaded from RAM.", flush=True)
+                return cache_files
+
+
+            def main():
+                ap = argparse.ArgumentParser()
+                ap.add_argument("--data-dir", default="./train")
+                ap.add_argument("--model", default=os.environ.get("BASE_MODEL_ID", DEFAULT_MODEL_ID))
+                ap.add_argument("--out-dir", default=f"./output/{PROJECT_NAME}")
+                ap.add_argument("--cache-dir", default="./cache_cpu")
+                ap.add_argument("--epochs", type=int, default=EPOCHS)
+                ap.add_argument("--max-steps", type=int, default=0, help="Stop after N optimizer steps (0 = full epochs)")
+                ap.add_argument("--max-samples", type=int, default=0, help="Optional cap on cached samples for quick smoke tests")
+                ap.add_argument("--threads", type=int, default=0)
+                ap.add_argument("--no-bf16", action="store_true")
+                args = ap.parse_args()
+
+                configure_cpu_runtime(args.threads)
+                use_bf16 = not args.no_bf16
+
+                data_dir = Path(args.data_dir)
+                out_dir = Path(args.out_dir)
+                out_dir.mkdir(parents=True, exist_ok=True)
+
+                samples = discover_samples(data_dir, args.max_samples)
+                if not samples:
+                    raise RuntimeError(f"No training images found under {data_dir}")
+                print(f"[CPU-TRAIN] Discovered {len(samples)} training images under {data_dir}", flush=True)
+
+                cache_files = precache_dataset(samples, args.model, Path(args.cache_dir), RESOLUTION)
+
+                print(f"[CPU-TRAIN] Phase 2 Train: loading {ROOT_PREFIX} backbone from {args.model}...", flush=True)
+                is_single_file = os.path.isfile(args.model) and args.model.lower().endswith(".safetensors")
+
+                if ARCH_KIND == "flux1":
+                    from diffusers import FluxTransformer2DModel
+                    backbone = FluxTransformer2DModel.from_pretrained(args.model, subfolder="transformer", torch_dtype=torch.bfloat16 if use_bf16 else torch.float32)
+                    target_modules = ["to_k", "to_q", "to_v", "to_out.0", "add_k_proj", "add_q_proj", "add_v_proj", "to_add_out"]
+                    noise_scheduler = None
+                elif ARCH_KIND in ("sdxl", "ponyxl"):
+                    from diffusers import DDPMScheduler, StableDiffusionXLPipeline, UNet2DConditionModel
+                    if is_single_file:
+                        pipe = StableDiffusionXLPipeline.from_single_file(args.model, torch_dtype=torch.float32)
+                        backbone = pipe.unet
+                        noise_scheduler = DDPMScheduler.from_config(pipe.scheduler.config)
+                        del pipe.vae, pipe.text_encoder, pipe.text_encoder_2, pipe
+                        gc.collect()
+                    else:
+                        backbone = UNet2DConditionModel.from_pretrained(args.model, subfolder="unet", torch_dtype=torch.float32)
+                        noise_scheduler = DDPMScheduler.from_pretrained(args.model, subfolder="scheduler")
+                    target_modules = ["to_k", "to_q", "to_v", "to_out.0"]
+                else:
+                    from diffusers import DDPMScheduler, StableDiffusionPipeline, UNet2DConditionModel
+                    if is_single_file:
+                        pipe = StableDiffusionPipeline.from_single_file(args.model, torch_dtype=torch.float32)
+                        backbone = pipe.unet
+                        noise_scheduler = DDPMScheduler.from_config(pipe.scheduler.config)
+                        del pipe.vae, pipe.text_encoder, pipe
+                        gc.collect()
+                    else:
+                        backbone = UNet2DConditionModel.from_pretrained(args.model, subfolder="unet", torch_dtype=torch.float32)
+                        noise_scheduler = DDPMScheduler.from_pretrained(args.model, subfolder="scheduler")
+                    target_modules = ["to_k", "to_q", "to_v", "to_out.0"]
+
+                backbone.enable_gradient_checkpointing()
+                lora_cfg = LoraConfig(r=LORA_RANK, lora_alpha=LORA_ALPHA, init_lora_weights="gaussian", target_modules=target_modules)
+                model = get_peft_model(backbone, lora_cfg)
+                trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+                print(f"[CPU-TRAIN] LoRA ready (rank={LORA_RANK}, alpha={LORA_ALPHA}, trainable params={trainable:,})", flush=True)
+
+                optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=LR, weight_decay=1e-2)
+                steps_per_epoch = max(1, math.ceil(len(cache_files) / max(1, BATCH_SIZE * GRAD_ACCUM)))
+                planned_steps = args.max_steps if args.max_steps > 0 else (steps_per_epoch * args.epochs)
+                lr_sched = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda s: lr_lambda(s, max(1, planned_steps)))
+
+                time_ids = torch.tensor([[RESOLUTION, RESOLUTION, 0, 0, RESOLUTION, RESOLUTION]], dtype=torch.float32)
+                flux_img_ids = prepare_flux_img_ids(RESOLUTION // 8, RESOLUTION // 8, torch.bfloat16 if use_bf16 else torch.float32) if ARCH_KIND == "flux1" else None
+                flux_txt_ids = torch.zeros(256, 3, dtype=torch.bfloat16 if use_bf16 else torch.float32) if ARCH_KIND == "flux1" else None
+
+                global_step = 0
+                micro_step = 0
+                t_start = time.perf_counter()
+                optimizer.zero_grad()
+
+                for epoch in range(args.epochs):
+                    order = torch.randperm(len(cache_files)).tolist()
+                    for batch_start in range(0, len(order), BATCH_SIZE):
+                        batch_idxs = order[batch_start:batch_start + BATCH_SIZE]
+                        loaded = [torch.load(cache_files[i], map_location="cpu", weights_only=True) for i in batch_idxs]
+                        latents = torch.stack([x["latents"] for x in loaded], dim=0).float()
+                        prompt_embeds = torch.stack([x["prompt_embeds"] for x in loaded], dim=0).float()
+                        bsz = latents.shape[0]
+                        noise = torch.randn_like(latents)
+
+                        with torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=use_bf16):
+                            if ARCH_KIND == "flux1":
+                                sigmas = torch.sigmoid(torch.randn((bsz,), dtype=torch.float32))
+                                sv = sigmas.view(bsz, 1, 1, 1)
+                                noisy = (1.0 - sv) * latents + sv * noise
+                                packed = pack_flux_latents(noisy)
+                                target = pack_flux_latents(noise - latents)
+                                pooled = torch.stack([x["pooled"] for x in loaded], dim=0).float()
+                                guidance = torch.full((bsz,), 1.0, dtype=torch.float32) if getattr(model.config, "guidance_embeds", False) else None
+                                pred = model(
+                                    hidden_states=packed,
+                                    timestep=sigmas,
+                                    guidance=guidance,
+                                    pooled_projections=pooled,
+                                    encoder_hidden_states=prompt_embeds,
+                                    txt_ids=flux_txt_ids,
+                                    img_ids=flux_img_ids,
+                                    return_dict=False,
+                                )[0]
+                                loss = F.mse_loss(pred.float(), target.float()) / GRAD_ACCUM
+                            elif ARCH_KIND in ("sdxl", "ponyxl"):
+                                timesteps = torch.randint(0, noise_scheduler.config.num_train_timesteps, (bsz,)).long()
+                                noisy = noise_scheduler.add_noise(latents, noise, timesteps)
+                                pooled = torch.stack([x["pooled"] for x in loaded], dim=0).float()
+                                added = {"text_embeds": pooled, "time_ids": time_ids.expand(bsz, -1)}
+                                pred = model(noisy, timesteps, encoder_hidden_states=prompt_embeds, added_cond_kwargs=added).sample
+                                loss = F.mse_loss(pred.float(), noise.float()) / GRAD_ACCUM
+                            else:
+                                timesteps = torch.randint(0, noise_scheduler.config.num_train_timesteps, (bsz,)).long()
+                                noisy = noise_scheduler.add_noise(latents, noise, timesteps)
+                                pred = model(noisy, timesteps, encoder_hidden_states=prompt_embeds).sample
+                                loss = F.mse_loss(pred.float(), noise.float()) / GRAD_ACCUM
+
+                        loss.backward()
+                        micro_step += 1
+
+                        if micro_step % GRAD_ACCUM == 0 or (batch_start + BATCH_SIZE >= len(order)):
+                            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                            optimizer.step()
+                            lr_sched.step()
+                            optimizer.zero_grad()
+                            global_step += 1
+                            elapsed = max(0.001, time.perf_counter() - t_start)
+                            sps = global_step / elapsed
+                            eta = max(0.0, (planned_steps - global_step) / max(sps, 1e-6))
+                            print(
+                                f"[CPU-TRAIN] epoch={epoch + 1}/{args.epochs} step={global_step}/{planned_steps} "
+                                f"loss={loss.item() * GRAD_ACCUM:.5f} lr={lr_sched.get_last_lr()[0]:.2e} "
+                                f"speed={sps:.3f} step/s eta={int(eta)}s",
+                                flush=True,
+                            )
+                            if args.max_steps > 0 and global_step >= args.max_steps:
+                                break
+
+                    if args.max_steps > 0 and global_step >= args.max_steps:
+                        break
+                    if SAVE_EVERY_N_EPOCHS > 0 and (epoch + 1) % SAVE_EVERY_N_EPOCHS == 0 and (epoch + 1) < args.epochs:
+                        ckpt = out_dir / f"{PROJECT_NAME}_e{epoch + 1:02d}.safetensors"
+                        export_haven_lora_safetensors(model, ckpt, ROOT_PREFIX, LORA_ALPHA, torch.float16, build_metadata(args.model, global_step))
+                        print(f"[CPU-TRAIN] Saved checkpoint: {ckpt}", flush=True)
+
+                final_path = out_dir / f"{PROJECT_NAME}.safetensors"
+                export_haven_lora_safetensors(model, final_path, ROOT_PREFIX, LORA_ALPHA, torch.float16, build_metadata(args.model, global_step))
+                local_sidecar = Path(f"./{PROJECT_NAME}.json")
+                if local_sidecar.exists():
+                    shutil.copy2(local_sidecar, out_dir / f"{PROJECT_NAME}.json")
+                print(f"[CPU-TRAIN] DONE! Saved Haven-native SafeTensors LoRA -> {final_path}", flush=True)
+
+
+            if __name__ == "__main__":
+                main()
+            """;
+    }
+
+    private static string EmitLocalCpuVideoScript(TrainingProfile p, ArchSpec spec, string baseModel, string safeProject, int warmup)
+    {
+        bool isLtx = p.Architecture == BaseModelArch.Ltx2;
+        int fps = Math.Clamp(p.VideoFps, 8, 60);
+        int frames = Math.Clamp(p.VideoFrameCount, 9, 161);
+        int height = Math.Max(256, (p.Resolution / 16) * 16);
+        int width = p.Architecture == BaseModelArch.Wan21 ? 832 : (int)(Math.Round(height * 16.0 / 9.0 / 16.0) * 16);
+        if (width < height) width = height;
+
+        string safeBase = baseModel.Replace("\\", "\\\\").Replace("\"", "\\\"");
+        string safeTrig = p.TriggerWord.Replace("\"", "\\\"");
+        string modelImports = isLtx
+            ? "from diffusers import AutoencoderKLLTXVideo, LTXVideoTransformer3DModel\nfrom transformers import AutoModel, AutoTokenizer"
+            : "from diffusers import AutoencoderKLWan, WanTransformer3DModel\nfrom transformers import AutoTokenizer, UMT5EncoderModel";
+        string vaeLoad = isLtx
+            ? "vae = AutoencoderKLLTXVideo.from_pretrained(model_id, subfolder='vae', torch_dtype=torch.bfloat16).eval()\ntext_encoder = AutoModel.from_pretrained(model_id, subfolder='text_encoder', torch_dtype=torch.bfloat16).eval()"
+            : "vae = AutoencoderKLWan.from_pretrained(model_id, subfolder='vae', torch_dtype=torch.bfloat16).eval()\ntext_encoder = UMT5EncoderModel.from_pretrained(model_id, subfolder='text_encoder', torch_dtype=torch.bfloat16).eval()";
+        string ditLoad = isLtx
+            ? "backbone = LTXVideoTransformer3DModel.from_pretrained(args.model, subfolder='transformer', torch_dtype=torch.bfloat16 if use_bf16 else torch.float32)\ntarget_modules = ['to_q', 'to_k', 'to_v', 'to_out.0']"
+            : "backbone = WanTransformer3DModel.from_pretrained(args.model, subfolder='transformer', torch_dtype=torch.bfloat16 if use_bf16 else torch.float32)\ntarget_modules = ['to_q', 'to_k', 'to_v', 'to_out.0', 'add_k_proj', 'add_v_proj']";
+
+        return $$"""
+            #!/usr/bin/env python3
+            '''
+            LoRA Forge — Local CPU Baseline Video LoRA Trainer ({{spec.DisplayName}})
+            Zero GPU / TPU / NPU required. Pre-caches video VAE latents + text embeddings to disk before
+            training the 3D transformer LoRA in bf16/oneDNN, exporting Haven-native diffusion_model.* SafeTensors.
+            '''
+            import argparse
+            import gc
+            import hashlib
+            import json
+            import math
+            import os
+            import shutil
+            import time
+            from pathlib import Path
+
+            import imageio.v3 as iio
+            import numpy as np
+            import torch
+            import torch.nn.functional as F
+            from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
+            from PIL import Image
+            from safetensors.torch import save_file
+            {{modelImports}}
+
+            VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".gif"}
+            DEFAULT_MODEL_ID = "{{safeBase}}"
+            PROJECT_NAME = "{{safeProject}}"
+            TRIGGER_WORD = "{{safeTrig}}"
+            WIDTH = {{width}}
+            HEIGHT = {{height}}
+            NUM_FRAMES = {{frames}}
+            TARGET_FPS = {{fps}}
+            GRAD_ACCUM = {{Math.Max(1, p.GradientAccumulation)}}
+            EPOCHS = {{Math.Max(1, p.Epochs)}}
+            LR = {{p.UnetLearningRate.ToString("G", CultureInfo.InvariantCulture)}}
+            WARMUP_STEPS = {{warmup}}
+            LORA_RANK = {{p.NetworkDim}}
+            LORA_ALPHA = {{p.NetworkAlpha}}
+
+            {{SharedHavenLoraExportPython}}
+
+
+            def discover_clips(data_dir: Path, max_samples: int) -> list[tuple[Path, str]]:
+                items = []
+                for p in sorted(data_dir.rglob("*")):
+                    if not p.is_file() or p.suffix.lower() not in VIDEO_EXTS:
+                        continue
+                    txt = p.with_suffix(".txt")
+                    cap = txt.read_text(encoding="utf-8").strip() if txt.exists() else TRIGGER_WORD
+                    items.append((p, cap or TRIGGER_WORD))
+                return items[:max_samples] if max_samples > 0 else items
+
+
+            def load_video_tensor(clip_path: Path) -> torch.Tensor:
+                frames = list(iio.imiter(str(clip_path)))
+                if not frames:
+                    raise RuntimeError(f"Empty video clip: {clip_path}")
+                idxs = np.linspace(0, len(frames) - 1, NUM_FRAMES, dtype=np.int64)
+                resized = []
+                for idx in idxs:
+                    im = Image.fromarray(frames[int(idx)]).convert("RGB").resize((WIDTH, HEIGHT), Image.BICUBIC)
+                    resized.append(np.asarray(im, dtype=np.float32) / 127.5 - 1.0)
+                arr = np.stack(resized, axis=0)  # (F, H, W, 3)
+                return torch.from_numpy(arr).permute(3, 0, 1, 2).unsqueeze(0)  # (1, 3, F, H, W)
+
+
+            def main():
+                ap = argparse.ArgumentParser()
+                ap.add_argument("--data-dir", default="./videos")
+                ap.add_argument("--model", default=os.environ.get("BASE_MODEL_ID", DEFAULT_MODEL_ID))
+                ap.add_argument("--out-dir", default=f"./output/{PROJECT_NAME}")
+                ap.add_argument("--cache-dir", default="./cache_cpu_video")
+                ap.add_argument("--epochs", type=int, default=EPOCHS)
+                ap.add_argument("--max-steps", type=int, default=0)
+                ap.add_argument("--max-samples", type=int, default=0)
+                ap.add_argument("--threads", type=int, default=0)
+                ap.add_argument("--no-bf16", action="store_true")
+                args = ap.parse_args()
+
+                logical = os.cpu_count() or 4
+                threads = args.threads if args.threads > 0 else max(1, logical // 2)
+                torch.set_num_threads(threads)
+                use_bf16 = not args.no_bf16
+                print(f"[CPU-VIDEO-TRAIN] PyTorch {torch.__version__} | {WIDTH}x{HEIGHT}x{NUM_FRAMES}@{TARGET_FPS}fps | threads={threads}", flush=True)
+
+                clips = discover_clips(Path(args.data_dir), args.max_samples)
+                if not clips:
+                    raise RuntimeError(f"No video clips found under {args.data_dir}")
+
+                cache_dir = Path(args.cache_dir)
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                cache_files = []
+                needed = []
+                for cp, cap in clips:
+                    sig = hashlib.sha256(f"{args.model}|{WIDTH}x{HEIGHT}x{NUM_FRAMES}|{cp.resolve()}|{cap}".encode("utf-8")).hexdigest()[:20]
+                    cf = cache_dir / f"{sig}.pt"
+                    cache_files.append(cf)
+                    if not cf.exists():
+                        needed.append((cp, cap, cf))
+
+                if needed:
+                    print(f"[CPU-VIDEO-TRAIN] Phase 1 Cache: encoding {len(needed)} video clips...", flush=True)
+                    model_id = args.model
+                    tokenizer = AutoTokenizer.from_pretrained(model_id, subfolder="tokenizer")
+                    {{vaeLoad.Replace("\n", "\n        ")}}
+                    with torch.no_grad():
+                        for i, (cp, cap, cf) in enumerate(needed, 1):
+                            vt = load_video_tensor(cp).to(torch.bfloat16)
+                            lat = vae.encode(vt).latent_dist.sample().to(torch.bfloat16)
+                            toks = tokenizer(cap, truncation=True, padding="max_length", max_length=256, return_tensors="pt")
+                            emb = text_encoder(input_ids=toks.input_ids, attention_mask=toks.attention_mask)[0].to(torch.bfloat16)
+                            torch.save({"latents": lat[0], "prompt_embeds": emb[0]}, cf)
+                            if i % 5 == 0 or i == len(needed):
+                                print(f"[CPU-VIDEO-TRAIN] Cached {i}/{len(needed)} clips", flush=True)
+                    del vae, text_encoder
+                    gc.collect()
+
+                print(f"[CPU-VIDEO-TRAIN] Phase 2 Train: loading 3D transformer from {args.model}...", flush=True)
+                {{ditLoad.Replace("\n", "\n    ")}}
+                backbone.enable_gradient_checkpointing()
+                lora_cfg = LoraConfig(r=LORA_RANK, lora_alpha=LORA_ALPHA, init_lora_weights="gaussian", target_modules=target_modules)
+                model = get_peft_model(backbone, lora_cfg)
+                optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=LR, weight_decay=1e-2)
+
+                out_dir = Path(args.out_dir)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                global_step = 0
+                micro_step = 0
+                t0 = time.perf_counter()
+                optimizer.zero_grad()
+
+                for epoch in range(args.epochs):
+                    for cf in cache_files:
+                        item = torch.load(cf, map_location="cpu", weights_only=True)
+                        latents = item["latents"].unsqueeze(0).float()
+                        prompt_embeds = item["prompt_embeds"].unsqueeze(0).float()
+                        noise = torch.randn_like(latents)
+                        sigmas = torch.sigmoid(torch.randn((1,), dtype=torch.float32))
+                        sv = sigmas.view(1, *([1] * (latents.ndim - 1)))
+                        noisy = (1.0 - sv) * latents + sv * noise
+                        target = noise - latents
+                        timesteps = sigmas * 1000.0
+
+                        with torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=use_bf16):
+                            pred = model(hidden_states=noisy, timestep=timesteps, encoder_hidden_states=prompt_embeds, return_dict=False)[0]
+                            loss = F.mse_loss(pred.float(), target.float()) / GRAD_ACCUM
+
+                        loss.backward()
+                        micro_step += 1
+                        if micro_step % GRAD_ACCUM == 0:
+                            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                            optimizer.step()
+                            optimizer.zero_grad()
+                            global_step += 1
+                            sps = global_step / max(0.001, time.perf_counter() - t0)
+                            print(f"[CPU-VIDEO-TRAIN] epoch={epoch + 1}/{args.epochs} step={global_step} loss={loss.item() * GRAD_ACCUM:.5f} speed={sps:.4f} step/s", flush=True)
+                            if args.max_steps > 0 and global_step >= args.max_steps:
+                                break
+                    if args.max_steps > 0 and global_step >= args.max_steps:
+                        break
+
+                meta = {
+                    "modelspec.title": PROJECT_NAME,
+                    "modelspec.architecture": "{{spec.ModelSpecArch}}",
+                    "modelspec.trigger_phrase": TRIGGER_WORD,
+                    "modelspec.resolution": f"{WIDTH}x{HEIGHT}x{NUM_FRAMES}@{TARGET_FPS}fps",
+                    "ss_output_name": PROJECT_NAME,
+                    "ss_sd_model_name": args.model,
+                    "ss_base_model_version": "{{spec.HavenBaseModel}}",
+                    "ss_network_dim": str(LORA_RANK),
+                    "ss_network_alpha": str(LORA_ALPHA),
+                    "ss_steps": str(global_step),
+                    "ss_optimizer": "AdamW (Local CPU)",
+                }
+                final_path = out_dir / f"{PROJECT_NAME}.safetensors"
+                export_haven_lora_safetensors(model, final_path, "diffusion_model", LORA_ALPHA, torch.bfloat16, meta)
+                local_sidecar = Path(f"./{PROJECT_NAME}.json")
+                if local_sidecar.exists():
+                    shutil.copy2(local_sidecar, out_dir / f"{PROJECT_NAME}.json")
+                print(f"[CPU-VIDEO-TRAIN] DONE! Saved Haven-native Video LoRA -> {final_path}", flush=True)
+
+
+            if __name__ == "__main__":
+                main()
             """;
     }
 }

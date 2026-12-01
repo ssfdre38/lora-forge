@@ -25,11 +25,15 @@ jobs:
             dotnet run -c Release --no-build -- emit "$TMP_DIR/$arch" --arch "$arch" --backend tpu --tpu-type v6e-4 --name "ci_$arch"
             python3 -m py_compile "$TMP_DIR/$arch/train_lora_tpu.py"
             python3 -m py_compile "$TMP_DIR/$arch/auto_caption.py"
+            dotnet run -c Release --no-build -- emit "$TMP_DIR/cpu_$arch" --arch "$arch" --backend cpu --name "ci_cpu_$arch"
+            python3 -m py_compile "$TMP_DIR/cpu_$arch/train_lora_cpu.py"
           done
           for varch in wan21 wan22 ltx2; do
             dotnet run -c Release --no-build -- emit "$TMP_DIR/$varch" --arch "$varch" --backend tpu --tpu-type v6e-4 --name "ci_$varch"
             python3 -m py_compile "$TMP_DIR/$varch/train_video_lora_tpu.py"
             python3 -m py_compile "$TMP_DIR/$varch/auto_caption_video.py"
+            dotnet run -c Release --no-build -- emit "$TMP_DIR/cpu_$varch" --arch "$varch" --backend cpu --name "ci_cpu_$varch"
+            python3 -m py_compile "$TMP_DIR/cpu_$varch/train_video_lora_cpu.py"
           done
 
   build-and-test-windows:

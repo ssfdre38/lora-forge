@@ -86,6 +86,16 @@ public partial class MainWindow : Window
         ViewEmit.Visibility = NavEmit.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         ViewInspect.Visibility = NavInspect.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         ViewVideo.Visibility = NavVideo.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+
+        // First-time-user polish: auto-analyze tags when opening Tab 3 with an active dataset directory.
+        if (NavTags.IsChecked == true && _lastTagReport is null)
+        {
+            string candidate = !string.IsNullOrWhiteSpace(TagDirBox.Text) ? TagDirBox.Text.Trim() : ScanDirBox.Text.Trim();
+            if (!string.IsNullOrWhiteSpace(candidate) && Directory.Exists(candidate))
+            {
+                AnalyzeTags_Click(this, new RoutedEventArgs());
+            }
+        }
     }
 
     private void Window_Drop(object sender, DragEventArgs e)
@@ -869,6 +879,19 @@ public partial class MainWindow : Window
     private void EmitParamChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!_isLoaded) return;
+        ComputeTarget backend = GetSelectedBackend();
+        EmitCpuRunPanel.Visibility = backend == ComputeTarget.LocalCpu ? Visibility.Visible : Visibility.Collapsed;
+        if (ReferenceEquals(sender, EmitBackendBox))
+        {
+            var defaults = TrainingConfigEmitter.CreateDefaultProfile(GetSelectedArch(), backend);
+            EmitBatchBox.Text = defaults.BatchSize.ToString();
+            EmitGradAccumBox.Text = defaults.GradientAccumulation.ToString();
+            if (backend == ComputeTarget.LocalCpu)
+            {
+                EmitResBox.Text = defaults.Resolution.ToString();
+                EmitRankBox.Text = defaults.NetworkDim.ToString();
+            }
+        }
         RefreshEmitPreview();
     }
 
@@ -900,8 +923,12 @@ public partial class MainWindow : Window
         _ => BaseModelArch.Sdxl
     };
 
-    private ComputeTarget GetSelectedBackend() =>
-        EmitBackendBox.SelectedIndex == 1 ? ComputeTarget.CloudTpuXla : ComputeTarget.CudaSdScripts;
+    private ComputeTarget GetSelectedBackend() => EmitBackendBox.SelectedIndex switch
+    {
+        1 => ComputeTarget.CloudTpuXla,
+        2 => ComputeTarget.LocalCpu,
+        _ => ComputeTarget.CudaSdScripts
+    };
 
     private TrainingPlan RefreshEmitPreview()
     {
@@ -939,7 +966,8 @@ public partial class MainWindow : Window
 
         TrainingPlan plan = TrainingConfigEmitter.BuildPlan(profile);
         _lastEmittedFiles = plan.EmittedFiles;
-        EmitScheduleLbl.Text = $"Schedule: {plan.TotalSteps:N0} steps ({plan.StepsPerEpoch:N0}/epoch) | Eff. Batch {plan.EffectiveBatchSize} | Est. ~{plan.EstimatedVramGb:0.0} GB VRAM";
+        string memUnit = backend == ComputeTarget.LocalCpu ? "GB Sys RAM" : "GB VRAM/HBM";
+        EmitScheduleLbl.Text = $"Schedule: {plan.TotalSteps:N0} steps ({plan.StepsPerEpoch:N0}/epoch) | Eff. Batch {plan.EffectiveBatchSize} | Est. ~{plan.EstimatedVramGb:0.0} {memUnit}";
 
         string? prevSelection = EmitPreviewFileSelect.SelectedItem?.ToString();
         EmitPreviewFileSelect.ItemsSource = plan.EmittedFiles.Keys.ToList();
@@ -973,6 +1001,77 @@ public partial class MainWindow : Window
 
         TrainingConfigEmitter.WritePlanToDirectory(plan, dlg.FolderName);
         StatusText.Text = $"Saved {plan.EmittedFiles.Count} training files to {dlg.FolderName}.";
+    }
+
+    private async void RunLocalCpuTrain_Click(object sender, RoutedEventArgs e)
+    {
+        BaseModelArch arch = GetSelectedArch();
+        bool isVideo = TrainingConfigEmitter.IsVideoArchitecture(arch);
+        string dataDir = isVideo
+            ? (!string.IsNullOrWhiteSpace(VidOutDirBox.Text) && Directory.Exists(VidOutDirBox.Text.Trim()) ? VidOutDirBox.Text.Trim() : VidSrcDirBox.Text.Trim())
+            : (!string.IsNullOrWhiteSpace(PrepOutDirBox.Text) && Directory.Exists(PrepOutDirBox.Text.Trim()) ? PrepOutDirBox.Text.Trim() : ScanDirBox.Text.Trim());
+
+        if (string.IsNullOrWhiteSpace(dataDir) || !Directory.Exists(dataDir))
+        {
+            var dataDlg = new OpenFolderDialog { Title = "Select Captioned Dataset Folder for Local CPU Training" };
+            if (dataDlg.ShowDialog() != true) return;
+            dataDir = dataDlg.FolderName;
+        }
+
+        var workDlg = new OpenFolderDialog { Title = "Select Work / Output Folder for Local CPU Training Run" };
+        if (workDlg.ShowDialog() != true) return;
+        string workDir = workDlg.FolderName;
+
+        var profile = BuildProjectSnapshot().Training with { Backend = ComputeTarget.LocalCpu };
+        int maxSteps = int.TryParse(EmitCpuMaxStepsBox.Text, out int ms) ? Math.Max(0, ms) : 0;
+        int maxSamples = int.TryParse(EmitCpuMaxSamplesBox.Text, out int msamp) ? Math.Max(0, msamp) : 0;
+        int threads = int.TryParse(EmitCpuThreadsBox.Text, out int th) ? Math.Max(0, th) : 0;
+
+        _activeCts?.Cancel();
+        _activeCts = new CancellationTokenSource();
+        var ct = _activeCts.Token;
+
+        RunCpuTrainBtn.IsEnabled = false;
+        CancelCpuTrainBtn.IsEnabled = true;
+        EmitPreviewBox.Text = $"[LOCAL CPU TRAINING STARTED]\nArch    : {profile.Architecture}\nDataset : {dataDir}\nWorkDir : {workDir}\nModel   : {profile.BaseModelId}\n\n";
+        StatusText.Text = $"Running local CPU LoRA training ({profile.ProjectName})...";
+
+        var log = new Progress<string>(line =>
+        {
+            EmitPreviewBox.AppendText(line + "\n");
+            EmitPreviewBox.ScrollToEnd();
+            if (line.StartsWith("[CPU-", StringComparison.Ordinal))
+            {
+                StatusText.Text = line;
+            }
+        });
+
+        try
+        {
+            var res = await Task.Run(
+                () => LocalCpuTrainer.RunTrainingAsync(profile, workDir, dataDir, maxSteps, maxSamples, threads, log, ct),
+                ct);
+
+            EmitPreviewBox.AppendText($"\n[LOCAL CPU TRAINING FINISHED] exit={res.ExitCode} | elapsed={res.Elapsed:hh\\:mm\\:ss} | output={(res.OutputExists ? res.ExpectedOutputSafeTensors : "(not written)")}\n");
+            StatusText.Text = res.ExitCode == 0 && res.OutputExists
+                ? $"Local CPU LoRA training complete! Saved: {res.ExpectedOutputSafeTensors}"
+                : $"Local CPU training exited with code {res.ExitCode}.";
+        }
+        catch (OperationCanceledException)
+        {
+            EmitPreviewBox.AppendText("\n[Local CPU training cancelled by user]\n");
+            StatusText.Text = "Local CPU training cancelled.";
+        }
+        catch (Exception ex)
+        {
+            EmitPreviewBox.AppendText($"\n[Local CPU training error] {ex.Message}\n");
+            StatusText.Text = $"Local CPU training error: {ex.Message}";
+        }
+        finally
+        {
+            RunCpuTrainBtn.IsEnabled = true;
+            CancelCpuTrainBtn.IsEnabled = false;
+        }
     }
 
     private void BrowseInspect_Click(object sender, RoutedEventArgs e)
@@ -1329,7 +1428,13 @@ public partial class MainWindow : Window
             EmitVideoFpsBox.Text = proj.Training.VideoFps.ToString();
             EmitVideoFramesBox.Text = proj.Training.VideoFrameCount.ToString();
             EmitVideoParamsPanel.Visibility = TrainingConfigEmitter.IsVideoArchitecture(proj.Training.Architecture) ? Visibility.Visible : Visibility.Collapsed;
-            EmitBackendBox.SelectedIndex = proj.Training.Backend == ComputeTarget.CloudTpuXla ? 1 : 0;
+            EmitBackendBox.SelectedIndex = proj.Training.Backend switch
+            {
+                ComputeTarget.CloudTpuXla => 1,
+                ComputeTarget.LocalCpu => 2,
+                _ => 0
+            };
+            EmitCpuRunPanel.Visibility = proj.Training.Backend == ComputeTarget.LocalCpu ? Visibility.Visible : Visibility.Collapsed;
             EmitBaseModelBox.Text = proj.Training.BaseModelId;
             EmitImagesBox.Text = proj.Training.ImageCount.ToString();
             EmitRepeatsBox.Text = proj.Training.Repeats.ToString();
@@ -1434,6 +1539,16 @@ public partial class MainWindow : Window
         try
         {
             var summary = await Task.Run(() => CaptionCurator.ApplyMutations(opts));
+            string jsonlStatus = summary.DryRun
+                ? "Skipped (dry-run)"
+                : (summary.MetadataJsonlSynced ? "Updated" : "No metadata.jsonl present (raw dataset folder)");
+            bool noRules = string.IsNullOrWhiteSpace(opts.EnsureTriggerPrefix)
+                && opts.StripTags.Count == 0
+                && opts.ReplaceTags.Count == 0
+                && !opts.ReplaceUnderscoresWithSpaces;
+            string hint = noRules && summary.FilesModified == 0
+                ? "\n[Hint] No strip/replace/prepend rules were entered — click 'Load Detected Noise' or fill in Find & Replace / Trigger Prefix above."
+                : "";
             TagLogBox.Text = $"""
                 {(summary.DryRun ? "[DRY RUN PREVIEW]" : "[TAG HYGIENE APPLIED]")}
                 Directory          : {dir}
@@ -1442,7 +1557,7 @@ public partial class MainWindow : Window
                 Tags Removed       : {summary.TagsRemoved:N0}
                 Tags Replaced      : {summary.TagsReplaced:N0}
                 Triggers Prepended : {summary.TriggersPrepended:N0}
-                metadata.jsonl Sync: {(summary.MetadataJsonlSynced ? "Updated" : "Not needed / dry-run")}
+                metadata.jsonl Sync: {jsonlStatus}{hint}
                 """;
             StatusText.Text = summary.DryRun
                 ? $"Tag hygiene dry run: {summary.FilesModified:N0} caption files would change."

@@ -48,6 +48,7 @@ public static class TestRunner
             Test("Wd14TaggerModelResolutionFormattingAndProtocol", () => TestWd14TaggerHelpers(tempRoot));
             Test("VideoDatasetScanPrepAndKeyframeConsensus", () => TestVideoDatasetEngineAsync(tempRoot).GetAwaiter().GetResult());
             Test("VideoConfigEmittersAndSafeTensorsWanLtx", () => TestVideoEmittersAndSafeTensors(tempRoot));
+            Test("LocalCpuBaselineEmittersAndProfileRoundTrip", () => TestLocalCpuBaselineEmitters(tempRoot));
         }
         finally
         {
@@ -1184,6 +1185,40 @@ public static class TestRunner
         var afterWan = SafeTensorsInspector.Inspect(wanOut);
         Assert(afterWan.CompatibilityWarnings.Count == 0 && afterWan.DetectedArchitecture == "wan21",
             $"Converted Wan LoRA still had warnings: {string.Join("; ", afterWan.CompatibilityWarnings)}");
+    }
+
+    private static void TestLocalCpuBaselineEmitters(string root)
+    {
+        foreach (BaseModelArch arch in Enum.GetValues<BaseModelArch>())
+        {
+            var prof = TrainingConfigEmitter.CreateDefaultProfile(arch, ComputeTarget.LocalCpu, $"cpu_{arch}", "cpu_tok");
+            var plan = TrainingConfigEmitter.BuildPlan(prof);
+            bool isVid = TrainingConfigEmitter.IsVideoArchitecture(arch);
+            string pyKey = isVid ? "train_video_lora_cpu.py" : "train_lora_cpu.py";
+
+            Assert(plan.EmittedFiles.ContainsKey(pyKey), $"LocalCpu {arch} missing {pyKey}");
+            Assert(plan.EmittedFiles.ContainsKey("run_cpu.ps1") && plan.EmittedFiles.ContainsKey("run_cpu.sh"),
+                $"LocalCpu {arch} missing run_cpu launchers");
+            Assert(plan.EmittedFiles[pyKey].Contains("export_haven_lora_safetensors"),
+                $"LocalCpu {arch} must export Haven-native SafeTensors");
+            Assert(plan.EmittedFiles[pyKey].Contains("torch.amp.autocast(\"cpu\""),
+                $"LocalCpu {arch} must use CPU bf16 autocast");
+            if (!isVid && arch != BaseModelArch.Flux1)
+            {
+                Assert(plan.EmittedFiles[pyKey].Contains("from_single_file"),
+                    $"LocalCpu {arch} should support local .safetensors checkpoints via from_single_file");
+            }
+        }
+
+        string profPath = Path.Combine(root, "cpu_profile.loraforge.json");
+        var saved = new LoraForgeProjectFile
+        {
+            DatasetDirectory = root,
+            Training = TrainingConfigEmitter.CreateDefaultProfile(BaseModelArch.Sdxl, ComputeTarget.LocalCpu, "cpu_xl", "xl_tok")
+        };
+        ProjectProfileStore.Save(profPath, saved);
+        var loaded = ProjectProfileStore.Load(profPath);
+        Assert(loaded.Training.Backend == ComputeTarget.LocalCpu, "Expected LocalCpu backend roundtrip");
     }
 
     private static void WriteGradientBmp(string path, int w, int h, bool invert)

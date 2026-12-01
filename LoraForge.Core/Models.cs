@@ -52,7 +52,8 @@ public enum VideoExclusionFlags
 public enum ComputeTarget
 {
     CudaSdScripts,
-    CloudTpuXla
+    CloudTpuXla,
+    LocalCpu
 }
 
 /// <summary>Flags explaining why an item is recommended for exclusion during dataset curation.</summary>
