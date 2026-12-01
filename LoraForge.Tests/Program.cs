@@ -32,7 +32,12 @@ internal static class TestRunner
             Test("ConfigEmitterAllArchsCudaAndTpu", TestConfigEmitterAllArchs);
             Test("SafeTensorsHeaderInspector", () => TestSafeTensorsInspector(tempRoot));
             Test("SafeTensorsHavenArchTriggersAndSidecar", () => TestSafeTensorsHavenFeatures(tempRoot));
+            Test("SafeTensorsPeftPrefixCompatibilityWarning", () => TestSafeTensorsPeftWarning(tempRoot));
             Test("AutoCaptionerOllamaAndOpenAiMocked", () => TestAutoCaptionerAsync(tempRoot).GetAwaiter().GetResult());
+            Test("TpuMultiChipEffectiveBatchAndHavenExportKeys", TestTpuMultiChipAndExportKeys);
+            Test("CaptionCuratorAnalyticsAndBulkHygiene", () => TestCaptionCurator(tempRoot));
+            Test("ProjectProfileSaveAndLoadRoundTrip", () => TestProjectProfileStore(tempRoot));
+            Test("HavenBridgeTelemetryAndSmokeRenderMocked", () => TestHavenBridgeAsync().GetAwaiter().GetResult());
         }
         finally
         {
@@ -446,6 +451,132 @@ internal static class TestRunner
         Assert(res2.CaptionedCount == 2 && res2.FailedCount == 0, $"Expected 2 overwritten captions, got {res2.CaptionedCount}");
         string cap2 = File.ReadAllText(Path.Combine(ds, "02_existing.txt"));
         Assert(cap2 == "forge_tok, studio portrait, crisp detail", $"OpenAI caption mismatch: '{cap2}'");
+    }
+
+    private static void TestSafeTensorsPeftWarning(string root)
+    {
+        string path = Path.Combine(root, "raw_peft.safetensors");
+        string headerJson = """{"__metadata__":{"ss_network_dim":"16","ss_network_alpha":"8"},"base_model.model.down_blocks.0.attentions.0.transformer_blocks.0.attn1.to_q.lora_A.weight":{"dtype":"F16","shape":[16,320],"data_offsets":[0,10240]}}""";
+        WriteMockSafeTensors(path, headerJson, 10240);
+
+        var info = SafeTensorsInspector.Inspect(path);
+        Assert(info.CompatibilityWarnings.Any(w => w.Contains("base_model.model")), "Expected PEFT base_model.model warning");
+        Assert(info.CompatibilityWarnings.Any(w => w.Contains(".alpha")), "Expected missing .alpha warning");
+    }
+
+    private static void TestTpuMultiChipAndExportKeys()
+    {
+        Assert(TrainingConfigEmitter.ResolveTpuChipCount("v6e-4") == 4, "Expected 4 chips for v6e-4");
+        Assert(TrainingConfigEmitter.ResolveTpuChipCount("v5litepod-8") == 8, "Expected 8 chips for v5litepod-8");
+        Assert(TrainingConfigEmitter.ResolveTpuChipCount("v5litepod-1") == 1, "Expected 1 chip for v5litepod-1");
+
+        var profile = TrainingConfigEmitter.CreateDefaultProfile(BaseModelArch.Sdxl, ComputeTarget.CloudTpuXla, "mc_xl", "xl_tok") with
+        {
+            TpuAcceleratorType = "v6e-4",
+            BatchSize = 2,
+            GradientAccumulation = 2,
+            ImageCount = 160,
+            Repeats = 1,
+            Epochs = 4
+        };
+        var plan = TrainingConfigEmitter.BuildPlan(profile);
+        Assert(plan.EffectiveBatchSize == 16, $"Expected eff batch 16 (2*2*4 chips), got {plan.EffectiveBatchSize}");
+        Assert(plan.StepsPerEpoch == 10, $"Expected 10 steps/epoch, got {plan.StepsPerEpoch}");
+        Assert(plan.TotalSteps == 40, $"Expected 40 total steps, got {plan.TotalSteps}");
+
+        string py = plan.EmittedFiles["train_lora_tpu.py"];
+        Assert(py.Contains("xmp.spawn(train_worker"), "Expected multi-chip xmp.spawn entrypoint");
+        Assert(py.Contains("MpDeviceLoader"), "Expected MpDeviceLoader for multi-chip TPU");
+        Assert(py.Contains("export_haven_lora_safetensors"), "Expected Haven-native SafeTensors converter");
+        Assert(py.Contains(".lora_down.weight") && py.Contains(".alpha"), "Expected Haven/sd.cpp native tensor keys");
+    }
+
+    private static void TestCaptionCurator(string root)
+    {
+        string dir = Path.Combine(root, "tags_ds");
+        Directory.CreateDirectory(dir);
+
+        File.WriteAllText(Path.Combine(dir, "000001_a.txt"), "dark_armor, watermark, studio lighting, dark_armor, signature");
+        File.WriteAllText(Path.Combine(dir, "000002_b.txt"), "cyber_style, 1girl, watermark, dramatic glow");
+        File.WriteAllText(Path.Combine(dir, "metadata.jsonl"),
+            "{\"file_name\":\"000001_a.png\",\"text\":\"old\"}\n{\"file_name\":\"000002_b.png\",\"text\":\"old2\"}\n");
+
+        var analytics = CaptionCurator.Analyze(dir);
+        Assert(analytics.CaptionFileCount == 2, $"Expected 2 caption files, got {analytics.CaptionFileCount}");
+        Assert(analytics.DetectedNoiseTags.Any(t => t.Tag == "watermark" && t.Count == 2), "Expected watermark noise tag detected");
+        Assert(analytics.DetectedNoiseTags.Any(t => t.Tag == "signature" && t.Count == 1), "Expected signature noise tag detected");
+
+        var summary = CaptionCurator.ApplyMutations(new TagMutationOptions
+        {
+            RootDirectory = dir,
+            EnsureTriggerPrefix = "cyber_style",
+            StripTags = ["watermark", "signature"],
+            ReplaceTags = new Dictionary<string, string> { ["1girl"] = "heroine" },
+            DeduplicateTags = true,
+            ReplaceUnderscoresWithSpaces = true,
+            SyncMetadataJsonl = true
+        });
+
+        Assert(summary.FilesModified == 2, $"Expected 2 modified files, got {summary.FilesModified}");
+        Assert(summary.TriggersPrepended == 1, $"Expected 1 trigger prepended, got {summary.TriggersPrepended}");
+        Assert(summary.TagsReplaced == 1, $"Expected 1 tag replaced, got {summary.TagsReplaced}");
+        Assert(summary.MetadataJsonlSynced, "Expected metadata.jsonl to be synchronized");
+
+        string cap1 = File.ReadAllText(Path.Combine(dir, "000001_a.txt"));
+        string cap2 = File.ReadAllText(Path.Combine(dir, "000002_b.txt"));
+        Assert(cap1 == "cyber_style, dark armor, studio lighting", $"Unexpected cap1: '{cap1}'");
+        Assert(cap2 == "cyber_style, heroine, dramatic glow", $"Unexpected cap2: '{cap2}'");
+
+        string jsonl = File.ReadAllText(Path.Combine(dir, "metadata.jsonl"));
+        Assert(jsonl.Contains("cyber_style, dark armor, studio lighting"), "metadata.jsonl did not sync cap1");
+    }
+
+    private static void TestProjectProfileStore(string root)
+    {
+        string path = Path.Combine(root, "demo.loraforge.json");
+        var orig = new LoraForgeProjectFile
+        {
+            DatasetDirectory = "/data/raw",
+            StagedOutputDirectory = "/data/staged",
+            HavenServerUrl = "http://127.0.0.1:1234",
+            Training = TrainingConfigEmitter.CreateDefaultProfile(BaseModelArch.Flux1, ComputeTarget.CloudTpuXla, "flux_proj", "flux_tok") with
+            {
+                TpuAcceleratorType = "v6e-4",
+                UseSpotTpu = true
+            }
+        };
+
+        ProjectProfileStore.Save(path, orig);
+        var loaded = ProjectProfileStore.Load(path);
+        Assert(loaded.DatasetDirectory == "/data/raw", "DatasetDirectory mismatch");
+        Assert(loaded.Training.Architecture == BaseModelArch.Flux1, "Architecture mismatch");
+        Assert(loaded.Training.Backend == ComputeTarget.CloudTpuXla, "Backend mismatch");
+        Assert(loaded.Training.TpuAcceleratorType == "v6e-4", "TPU type mismatch");
+    }
+
+    private static async Task TestHavenBridgeAsync()
+    {
+        var telemetryHandler = new MockVisionHandler(req =>
+        {
+            Assert(req.RequestUri!.AbsolutePath == "/api/telemetry", $"Unexpected telemetry path: {req.RequestUri}");
+            return """{"ok":true,"active_model":"RealVisXL.safetensors","active_arch":"sdxl","loras":[{"name":"my_lora_v1","base_arch":"sdxl","recommended_weight":0.85,"triggers":["my_tok"]}]}""";
+        });
+
+        var snap = await HavenBridgeClient.ProbeTelemetryAsync("http://127.0.0.1:1234", httpHandler: telemetryHandler);
+        Assert(snap.IsReachable, "Expected reachable telemetry snapshot");
+        Assert(snap.ActiveModel == "RealVisXL.safetensors", "ActiveModel mismatch");
+        Assert(snap.DiscoveredLoras.Count == 1 && snap.DiscoveredLoras[0].Name == "my_lora_v1", "Discovered LoRA mismatch");
+
+        byte[] expectedPng = MakeFakePng(64, 64, 7);
+        string b64 = Convert.ToBase64String(expectedPng);
+        var renderHandler = new MockVisionHandler(req =>
+        {
+            Assert(req.RequestUri!.AbsolutePath == "/v1/images/generations", $"Unexpected render path: {req.RequestUri}");
+            return $$"""{"data":[{"b64_json":"{{b64}}"}]}""";
+        });
+
+        byte[] got = await HavenBridgeClient.SmokeTestRenderAsync("http://127.0.0.1:1234", "test prompt", "my_lora_v1", 0.85, httpHandler: renderHandler);
+        Assert(got.SequenceEqual(expectedPng), "Smoke-test PNG bytes mismatch");
     }
 
     private static void WriteMockSafeTensors(string path, string headerJson, int payloadBytes)

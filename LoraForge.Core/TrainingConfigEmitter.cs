@@ -6,8 +6,8 @@ namespace LoraForge.Core;
 
 /// <summary>
 /// Parameterized configuration and cloud runner emitter generating ready-to-execute
-/// sd-scripts CUDA manifests, architecture-accurate Cloud TPU torch_xla jobs,
-/// optional cloud auto-captioning scripts, and Haven Diffusion LoRA sidecars.
+/// sd-scripts CUDA manifests, multi-chip Cloud TPU torch_xla jobs exporting Haven-native
+/// SafeTensors LoRAs, optional cloud auto-captioning scripts, and Haven Diffusion sidecars.
 /// </summary>
 public static class TrainingConfigEmitter
 {
@@ -38,6 +38,50 @@ public static class TrainingConfigEmitter
                 "FLUX.1-dev", "Flux.1 D", "flux-1-dev",
                 1024, "black-forest-labs/FLUX.1-dev", "flux_train_network.py", 1, 21.5, "FLUX.1")
         };
+
+    private const string SharedHavenLoraExportPython = """
+def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, lora_alpha: float, dtype, metadata: dict):
+    '''
+    Converts PEFT state dict (base_model.model.*.lora_A/B.weight) into Haven Diffusion /
+    stable-diffusion.cpp / ComfyUI-native keys (<root_prefix>.*.lora_down.weight, .lora_up.weight, .alpha)
+    so every tensor loads cleanly without being silently skipped.
+    '''
+    raw = get_peft_model_state_dict(peft_model)
+    converted = {}
+    seen_stems = set()
+    for key, tensor in raw.items():
+        clean = key
+        for strip in ("base_model.model.", f"{root_prefix}."):
+            if clean.startswith(strip):
+                clean = clean[len(strip):]
+
+        if clean.endswith(".lora_A.default.weight"):
+            stem = clean[:-len(".lora_A.default.weight")]
+            suffix = ".lora_down.weight"
+        elif clean.endswith(".lora_B.default.weight"):
+            stem = clean[:-len(".lora_B.default.weight")]
+            suffix = ".lora_up.weight"
+        elif clean.endswith(".lora_A.weight"):
+            stem = clean[:-len(".lora_A.weight")]
+            suffix = ".lora_down.weight"
+        elif clean.endswith(".lora_B.weight"):
+            stem = clean[:-len(".lora_B.weight")]
+            suffix = ".lora_up.weight"
+        else:
+            continue
+
+        full_stem = f"{root_prefix}.{stem}"
+        converted[full_stem + suffix] = tensor.detach().to("cpu", dtype=dtype).contiguous()
+        seen_stems.add(full_stem)
+
+    alpha_scalar = torch.tensor(float(lora_alpha), dtype=torch.float32)
+    for stem in sorted(seen_stems):
+        converted[stem + ".alpha"] = alpha_scalar
+
+    meta = dict(metadata)
+    meta["alpha"] = str(lora_alpha)
+    save_file(converted, str(out_path), metadata=meta)
+""";
 
     /// <summary>Returns recommended defaults for a chosen diffusion architecture.</summary>
     public static TrainingProfile CreateDefaultProfile(
@@ -72,6 +116,19 @@ public static class TrainingConfigEmitter
             return "tpu-ubuntu2204-base";
         }
         return "v2-alpha-tpuv5";
+    }
+
+    /// <summary>Parses chip count from a Cloud TPU accelerator string (e.g. v6e-4 -> 4, v5litepod-1 -> 1).</summary>
+    public static int ResolveTpuChipCount(string? acceleratorType)
+    {
+        if (string.IsNullOrWhiteSpace(acceleratorType)) return 1;
+        int dash = acceleratorType.LastIndexOf('-');
+        if (dash >= 0 && dash + 1 < acceleratorType.Length &&
+            int.TryParse(acceleratorType[(dash + 1)..], out int chips) && chips >= 1)
+        {
+            return Math.Min(chips, 256);
+        }
+        return 1;
     }
 
     /// <summary>Computes recommended Haven Diffusion inference LoRA weight matching runtime.cpp heuristics.</summary>
@@ -128,7 +185,10 @@ public static class TrainingConfigEmitter
         ArgumentNullException.ThrowIfNull(profile);
         ArchSpec spec = ArchTable[profile.Architecture];
 
-        int effBatch = Math.Max(1, profile.BatchSize) * Math.Max(1, profile.GradientAccumulation);
+        int replicas = profile.Backend == ComputeTarget.CloudTpuXla
+            ? ResolveTpuChipCount(profile.TpuAcceleratorType)
+            : 1;
+        int effBatch = Math.Max(1, profile.BatchSize) * Math.Max(1, profile.GradientAccumulation) * replicas;
         long samplesPerEpoch = Math.Max(1L, (long)profile.ImageCount * Math.Max(1, profile.Repeats));
         int stepsPerEpoch = (int)Math.Max(1, Math.Ceiling((double)samplesPerEpoch / effBatch));
         int totalSteps = stepsPerEpoch * Math.Max(1, profile.Epochs);
@@ -139,7 +199,7 @@ public static class TrainingConfigEmitter
 
         Dictionary<string, string> files = profile.Backend == ComputeTarget.CudaSdScripts
             ? EmitCudaBundle(profile, spec, totalSteps, estVram)
-            : EmitCloudTpuBundle(profile, spec, totalSteps, estVram);
+            : EmitCloudTpuBundle(profile, spec, totalSteps, estVram, replicas);
 
         if (profile.EmitCloudAutoCaptioner)
         {
@@ -347,7 +407,7 @@ public static class TrainingConfigEmitter
         };
     }
 
-    private static Dictionary<string, string> EmitCloudTpuBundle(TrainingProfile p, ArchSpec spec, int totalSteps, double estVramGb)
+    private static Dictionary<string, string> EmitCloudTpuBundle(TrainingProfile p, ArchSpec spec, int totalSteps, double estVramGb, int tpuChips)
     {
         string baseModel = string.IsNullOrWhiteSpace(p.BaseModelId) ? spec.DefaultModelId : p.BaseModelId;
         string safeProject = DatasetPrepEngine.SanitizeFolderToken(p.ProjectName);
@@ -414,13 +474,13 @@ public static class TrainingConfigEmitter
             LoRA Forge — Cloud TPU Execution Guide ({spec.DisplayName})
             Project        : {safeProject}
             Trigger Token  : {p.TriggerWord}
-            TPU Type       : {p.TpuAcceleratorType} ({p.GcpZone}, runtime {runtimeVersion}{(p.UseSpotTpu ? ", Spot" : "")})
+            TPU Type       : {p.TpuAcceleratorType} ({tpuChips} chip(s), {p.GcpZone}, runtime {runtimeVersion}{(p.UseSpotTpu ? ", Spot" : "")})
             Fixed Res      : {p.Resolution}x{p.Resolution} (avoids XLA bucket graph recompiles)
-            Total Steps    : {totalSteps:N0} (Est. ~{estVramGb:0.0} GB HBM)
+            Total Steps    : {totalSteps:N0} (Eff. batch {p.BatchSize * p.GradientAccumulation * tpuChips} across {tpuChips} chip(s) | Est. ~{estVramGb:0.0} GB HBM/chip)
 
             1. Export dataset using Flat Diffusers / TPU layout (./train/images + ./metadata.jsonl).
             2. Run: bash ./provision_tpu.sh  (or AUTO_CAPTION=1 bash ./provision_tpu.sh for uncaptioned sets)
-            3. Copy {safeProject}.safetensors and {safeProject}.json from GCS into Haven Diffusion's models/lora-models/ directory.
+            3. Copy {safeProject}.safetensors (Haven/sd.cpp native keys + .alpha scalars) and {safeProject}.json from GCS into Haven Diffusion's models/lora-models/ directory.
             """;
 
         return new Dictionary<string, string>
@@ -436,9 +496,9 @@ public static class TrainingConfigEmitter
         return $$"""
             #!/usr/bin/env python3
             '''
-            LoRA Forge — Cloud TPU ({{p.TpuAcceleratorType}}) Fixed-Resolution Trainer ({{spec.DisplayName}})
-            Uses diffusers + peft + torch_xla in bf16 with fixed {{p.Resolution}}x{{p.Resolution}} inputs to prevent XLA graph recompiles.
-            Exports a single Haven-compatible .safetensors adapter with modelspec & ss_* metadata.
+            LoRA Forge — Multi-Chip Cloud TPU ({{p.TpuAcceleratorType}}) Fixed-Resolution Trainer ({{spec.DisplayName}})
+            Uses diffusers + peft + torch_xla (xmp.spawn + MpDeviceLoader) in bf16 with fixed {{p.Resolution}}x{{p.Resolution}} inputs.
+            Exports Haven Diffusion / stable-diffusion.cpp / ComfyUI-native .safetensors (unet.*.lora_down/up + .alpha).
             '''
             import json
             import math
@@ -448,9 +508,13 @@ public static class TrainingConfigEmitter
             import torch
             import torch.nn.functional as F
             import torch_xla.core.xla_model as xm
+            import torch_xla.distributed.parallel_loader as pl
+            import torch_xla.distributed.xla_multiprocessing as xmp
+            import torch_xla.runtime as xr
             from PIL import Image, ImageOps
             from safetensors.torch import save_file
             from torch.utils.data import DataLoader, Dataset
+            from torch.utils.data.distributed import DistributedSampler
             from torchvision import transforms
             from diffusers import AutoencoderKL, DDPMScheduler, UNet2DConditionModel
             from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
@@ -466,6 +530,7 @@ public static class TrainingConfigEmitter
             BATCH_SIZE = {{p.BatchSize}}
             GRAD_ACCUM = {{Math.Max(1, p.GradientAccumulation)}}
             EPOCHS = {{p.Epochs}}
+            SAVE_EVERY_N_EPOCHS = int(os.environ.get("SAVE_EVERY_N_EPOCHS", "2"))
             LR = {{p.UnetLearningRate.ToString("G", CultureInfo.InvariantCulture)}}
             WARMUP_STEPS = {{warmup}}
             LORA_RANK = {{p.NetworkDim}}
@@ -495,6 +560,8 @@ public static class TrainingConfigEmitter
                     return pix, tok.input_ids.squeeze(0)
 
 
+            {{SharedHavenLoraExportPython}}
+
             def lr_lambda(step: int, total_steps: int) -> float:
                 if step < WARMUP_STEPS:
                     return float(step + 1) / float(max(1, WARMUP_STEPS))
@@ -502,8 +569,27 @@ public static class TrainingConfigEmitter
                 return max(0.05, 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
 
 
-            def main():
+            def build_metadata(global_step: int) -> dict:
+                return {
+                    "modelspec.title": PROJECT_NAME,
+                    "modelspec.architecture": "{{spec.ModelSpecArch}}",
+                    "modelspec.trigger_phrase": TRIGGER_WORD,
+                    "modelspec.resolution": f"{RESOLUTION}x{RESOLUTION}",
+                    "ss_output_name": PROJECT_NAME,
+                    "ss_sd_model_name": MODEL_ID,
+                    "ss_base_model_version": "{{spec.HavenBaseModel}}",
+                    "ss_network_dim": str(LORA_RANK),
+                    "ss_network_alpha": str(LORA_ALPHA),
+                    "ss_steps": str(global_step),
+                    "ss_optimizer": "AdamW (torch_xla)",
+                }
+
+
+            def train_worker(rank: int):
                 device = xm.xla_device()
+                world_size = xr.world_size()
+                ordinal = xr.global_ordinal()
+
                 tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, subfolder="tokenizer")
                 text_encoder = CLIPTextModel.from_pretrained(MODEL_ID, subfolder="text_encoder", torch_dtype=torch.bfloat16).to(device).eval()
                 vae = AutoencoderKL.from_pretrained(MODEL_ID, subfolder="vae", torch_dtype=torch.bfloat16).to(device).eval()
@@ -521,22 +607,27 @@ public static class TrainingConfigEmitter
                 ds = FixedResJsonlDataset(DATA_DIR, META_JSONL, tokenizer)
                 if len(ds) == 0:
                     raise RuntimeError(f"Empty dataset in {META_JSONL}")
-                eff_bs = min(BATCH_SIZE, len(ds))
-                loader = DataLoader(ds, batch_size=eff_bs, shuffle=True, drop_last=len(ds) >= eff_bs)
+                sampler = DistributedSampler(ds, num_replicas=world_size, rank=ordinal, shuffle=True)
+                eff_bs = min(BATCH_SIZE, max(1, len(ds) // max(1, world_size)))
+                loader = DataLoader(ds, batch_size=eff_bs, sampler=sampler, drop_last=len(ds) >= eff_bs * world_size)
 
                 total_opt_steps = max(1, math.ceil(len(loader) / GRAD_ACCUM) * EPOCHS)
                 optimizer = torch.optim.AdamW(unet.parameters(), lr=LR, weight_decay=1e-2)
                 lr_sched = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda s: lr_lambda(s, total_opt_steps))
 
-                OUT_DIR.mkdir(parents=True, exist_ok=True)
+                if xm.is_master_ordinal():
+                    OUT_DIR.mkdir(parents=True, exist_ok=True)
+                xm.rendezvous("init")
+
                 global_step = 0
                 last_loss = 0.0
                 optimizer.zero_grad()
 
                 for epoch in range(EPOCHS):
-                    for step_idx, (pixels, input_ids) in enumerate(loader, 1):
-                        pixels = pixels.to(device=device, dtype=torch.bfloat16)
-                        input_ids = input_ids.to(device=device)
+                    sampler.set_epoch(epoch)
+                    para_loader = pl.MpDeviceLoader(loader, device)
+                    for step_idx, (pixels, input_ids) in enumerate(para_loader, 1):
+                        pixels = pixels.to(dtype=torch.bfloat16)
 
                         with torch.no_grad():
                             latents = vae.encode(pixels).latent_dist.sample() * vae.config.scaling_factor
@@ -557,29 +648,23 @@ public static class TrainingConfigEmitter
                             optimizer.zero_grad()
                             global_step += 1
 
-                    xm.master_print(f"Epoch {epoch + 1}/{EPOCHS} step={global_step} loss={last_loss:.5f}")
+                    xm.master_print(f"Epoch {epoch + 1}/{EPOCHS} chips={world_size} step={global_step} loss={last_loss:.5f}")
+                    if SAVE_EVERY_N_EPOCHS > 0 and (epoch + 1) % SAVE_EVERY_N_EPOCHS == 0 and (epoch + 1) < EPOCHS:
+                        xm.rendezvous(f"ckpt_{epoch + 1}")
+                        if xm.is_master_ordinal():
+                            ckpt = OUT_DIR / f"{PROJECT_NAME}_e{epoch + 1:02d}.safetensors"
+                            export_haven_lora_safetensors(unet, ckpt, "unet", LORA_ALPHA, torch.float16, build_metadata(global_step))
+                            xm.master_print(f"Saved epoch checkpoint: {ckpt}")
 
-                cpu_state = {k: v.detach().to("cpu", dtype=torch.float16).contiguous() for k, v in get_peft_model_state_dict(unet).items()}
-                metadata = {
-                    "modelspec.title": PROJECT_NAME,
-                    "modelspec.architecture": "{{spec.ModelSpecArch}}",
-                    "modelspec.trigger_phrase": TRIGGER_WORD,
-                    "modelspec.resolution": f"{RESOLUTION}x{RESOLUTION}",
-                    "ss_output_name": PROJECT_NAME,
-                    "ss_sd_model_name": MODEL_ID,
-                    "ss_base_model_version": "{{spec.HavenBaseModel}}",
-                    "ss_network_dim": str(LORA_RANK),
-                    "ss_network_alpha": str(LORA_ALPHA),
-                    "ss_steps": str(global_step),
-                    "ss_optimizer": "AdamW (torch_xla)",
-                }
-                save_file(cpu_state, str(OUT_DIR / f"{PROJECT_NAME}.safetensors"), metadata=metadata)
-                unet.to("cpu").save_pretrained(OUT_DIR / "peft_checkpoint")
-                xm.master_print(f"Saved Haven-ready SafeTensors LoRA to {OUT_DIR / f'{PROJECT_NAME}.safetensors'}")
+                xm.rendezvous("final_save")
+                if xm.is_master_ordinal():
+                    final_path = OUT_DIR / f"{PROJECT_NAME}.safetensors"
+                    export_haven_lora_safetensors(unet, final_path, "unet", LORA_ALPHA, torch.float16, build_metadata(global_step))
+                    xm.master_print(f"Saved Haven-ready SafeTensors LoRA to {final_path}")
 
 
             if __name__ == "__main__":
-                main()
+                xmp.spawn(train_worker, args=())
             """;
     }
 
@@ -589,9 +674,9 @@ public static class TrainingConfigEmitter
         return $$"""
             #!/usr/bin/env python3
             '''
-            LoRA Forge — Cloud TPU ({{p.TpuAcceleratorType}}) Fixed-Resolution SDXL / Pony XL Trainer ({{spec.DisplayName}})
-            Handles dual CLIP text encoders (CLIP-L + OpenCLIP-G) and SDXL added_cond_kwargs (text_embeds + time_ids)
-            in bf16 with fixed {{p.Resolution}}x{{p.Resolution}} inputs so XLA compiles once.
+            LoRA Forge — Multi-Chip Cloud TPU ({{p.TpuAcceleratorType}}) Fixed-Resolution SDXL / Pony XL Trainer ({{spec.DisplayName}})
+            Handles dual CLIP text encoders (CLIP-L + OpenCLIP-G), SDXL added_cond_kwargs (text_embeds + time_ids),
+            and xmp.spawn multi-chip data parallelism. Exports Haven/sd.cpp-native unet.*.lora_down/up + .alpha weights.
             '''
             import json
             import math
@@ -601,9 +686,13 @@ public static class TrainingConfigEmitter
             import torch
             import torch.nn.functional as F
             import torch_xla.core.xla_model as xm
+            import torch_xla.distributed.parallel_loader as pl
+            import torch_xla.distributed.xla_multiprocessing as xmp
+            import torch_xla.runtime as xr
             from PIL import Image, ImageOps
             from safetensors.torch import save_file
             from torch.utils.data import DataLoader, Dataset
+            from torch.utils.data.distributed import DistributedSampler
             from torchvision import transforms
             from diffusers import AutoencoderKL, DDPMScheduler, UNet2DConditionModel
             from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
@@ -619,6 +708,7 @@ public static class TrainingConfigEmitter
             BATCH_SIZE = {{p.BatchSize}}
             GRAD_ACCUM = {{Math.Max(1, p.GradientAccumulation)}}
             EPOCHS = {{p.Epochs}}
+            SAVE_EVERY_N_EPOCHS = int(os.environ.get("SAVE_EVERY_N_EPOCHS", "2"))
             LR = {{p.UnetLearningRate.ToString("G", CultureInfo.InvariantCulture)}}
             WARMUP_STEPS = {{warmup}}
             LORA_RANK = {{p.NetworkDim}}
@@ -651,6 +741,8 @@ public static class TrainingConfigEmitter
                     return pix, ids1, ids2
 
 
+            {{SharedHavenLoraExportPython}}
+
             def lr_lambda(step: int, total_steps: int) -> float:
                 if step < WARMUP_STEPS:
                     return float(step + 1) / float(max(1, WARMUP_STEPS))
@@ -658,8 +750,28 @@ public static class TrainingConfigEmitter
                 return max(0.05, 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
 
 
-            def main():
+            def build_metadata(global_step: int) -> dict:
+                return {
+                    "modelspec.title": PROJECT_NAME,
+                    "modelspec.architecture": "{{spec.ModelSpecArch}}",
+                    "modelspec.trigger_phrase": TRIGGER_WORD,
+                    "modelspec.resolution": f"{RESOLUTION}x{RESOLUTION}",
+                    "ss_output_name": PROJECT_NAME,
+                    "ss_sd_model_name": MODEL_ID,
+                    "ss_base_model_version": "{{spec.HavenBaseModel}}",
+                    "ss_network_dim": str(LORA_RANK),
+                    "ss_network_alpha": str(LORA_ALPHA),
+                    "ss_steps": str(global_step),
+                    "ss_clip_skip": "{{spec.ClipSkip}}",
+                    "ss_optimizer": "AdamW (torch_xla)",
+                }
+
+
+            def train_worker(rank: int):
                 device = xm.xla_device()
+                world_size = xr.world_size()
+                ordinal = xr.global_ordinal()
+
                 tok1 = AutoTokenizer.from_pretrained(MODEL_ID, subfolder="tokenizer", use_fast=False)
                 tok2 = AutoTokenizer.from_pretrained(MODEL_ID, subfolder="tokenizer_2", use_fast=False)
                 te1 = CLIPTextModel.from_pretrained(MODEL_ID, subfolder="text_encoder", torch_dtype=torch.bfloat16).to(device).eval()
@@ -679,29 +791,31 @@ public static class TrainingConfigEmitter
                 ds = FixedResSdxlDataset(DATA_DIR, META_JSONL, tok1, tok2)
                 if len(ds) == 0:
                     raise RuntimeError(f"Empty dataset in {META_JSONL}")
-                eff_bs = min(BATCH_SIZE, len(ds))
-                loader = DataLoader(ds, batch_size=eff_bs, shuffle=True, drop_last=len(ds) >= eff_bs)
+                sampler = DistributedSampler(ds, num_replicas=world_size, rank=ordinal, shuffle=True)
+                eff_bs = min(BATCH_SIZE, max(1, len(ds) // max(1, world_size)))
+                loader = DataLoader(ds, batch_size=eff_bs, sampler=sampler, drop_last=len(ds) >= eff_bs * world_size)
 
                 total_opt_steps = max(1, math.ceil(len(loader) / GRAD_ACCUM) * EPOCHS)
                 optimizer = torch.optim.AdamW(unet.parameters(), lr=LR, weight_decay=1e-2)
                 lr_sched = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda s: lr_lambda(s, total_opt_steps))
-
                 base_time_ids = torch.tensor([[RESOLUTION, RESOLUTION, 0, 0, RESOLUTION, RESOLUTION]], device=device, dtype=torch.bfloat16)
 
-                OUT_DIR.mkdir(parents=True, exist_ok=True)
+                if xm.is_master_ordinal():
+                    OUT_DIR.mkdir(parents=True, exist_ok=True)
+                xm.rendezvous("init")
+
                 global_step = 0
                 last_loss = 0.0
                 optimizer.zero_grad()
 
                 for epoch in range(EPOCHS):
-                    for step_idx, (pixels, ids1, ids2) in enumerate(loader, 1):
+                    sampler.set_epoch(epoch)
+                    para_loader = pl.MpDeviceLoader(loader, device)
+                    for step_idx, (pixels, ids1, ids2) in enumerate(para_loader, 1):
                         bsz = pixels.shape[0]
-                        ids1 = ids1.to(device=device)
-                        ids2 = ids2.to(device=device)
-
                         with torch.no_grad():
                             # Encode SDXL VAE in fp32 to prevent NaN overflow, then cast latents to bf16.
-                            latents = (vae.encode(pixels.to(device=device, dtype=torch.float32)).latent_dist.sample() * vae.config.scaling_factor).to(torch.bfloat16)
+                            latents = (vae.encode(pixels.to(dtype=torch.float32)).latent_dist.sample() * vae.config.scaling_factor).to(torch.bfloat16)
                             out1 = te1(ids1, output_hidden_states=True)
                             out2 = te2(ids2, output_hidden_states=True)
                             prompt_embeds = torch.cat([out1.hidden_states[CLIP_HIDDEN_INDEX], out2.hidden_states[CLIP_HIDDEN_INDEX]], dim=-1)
@@ -728,30 +842,23 @@ public static class TrainingConfigEmitter
                             optimizer.zero_grad()
                             global_step += 1
 
-                    xm.master_print(f"Epoch {epoch + 1}/{EPOCHS} step={global_step} loss={last_loss:.5f}")
+                    xm.master_print(f"Epoch {epoch + 1}/{EPOCHS} chips={world_size} step={global_step} loss={last_loss:.5f}")
+                    if SAVE_EVERY_N_EPOCHS > 0 and (epoch + 1) % SAVE_EVERY_N_EPOCHS == 0 and (epoch + 1) < EPOCHS:
+                        xm.rendezvous(f"ckpt_{epoch + 1}")
+                        if xm.is_master_ordinal():
+                            ckpt = OUT_DIR / f"{PROJECT_NAME}_e{epoch + 1:02d}.safetensors"
+                            export_haven_lora_safetensors(unet, ckpt, "unet", LORA_ALPHA, torch.float16, build_metadata(global_step))
+                            xm.master_print(f"Saved epoch checkpoint: {ckpt}")
 
-                cpu_state = {k: v.detach().to("cpu", dtype=torch.float16).contiguous() for k, v in get_peft_model_state_dict(unet).items()}
-                metadata = {
-                    "modelspec.title": PROJECT_NAME,
-                    "modelspec.architecture": "{{spec.ModelSpecArch}}",
-                    "modelspec.trigger_phrase": TRIGGER_WORD,
-                    "modelspec.resolution": f"{RESOLUTION}x{RESOLUTION}",
-                    "ss_output_name": PROJECT_NAME,
-                    "ss_sd_model_name": MODEL_ID,
-                    "ss_base_model_version": "{{spec.HavenBaseModel}}",
-                    "ss_network_dim": str(LORA_RANK),
-                    "ss_network_alpha": str(LORA_ALPHA),
-                    "ss_steps": str(global_step),
-                    "ss_clip_skip": "{{spec.ClipSkip}}",
-                    "ss_optimizer": "AdamW (torch_xla)",
-                }
-                save_file(cpu_state, str(OUT_DIR / f"{PROJECT_NAME}.safetensors"), metadata=metadata)
-                unet.to("cpu").save_pretrained(OUT_DIR / "peft_checkpoint")
-                xm.master_print(f"Saved Haven-ready SDXL SafeTensors LoRA to {OUT_DIR / f'{PROJECT_NAME}.safetensors'}")
+                xm.rendezvous("final_save")
+                if xm.is_master_ordinal():
+                    final_path = OUT_DIR / f"{PROJECT_NAME}.safetensors"
+                    export_haven_lora_safetensors(unet, final_path, "unet", LORA_ALPHA, torch.float16, build_metadata(global_step))
+                    xm.master_print(f"Saved Haven-ready SDXL SafeTensors LoRA to {final_path}")
 
 
             if __name__ == "__main__":
-                main()
+                xmp.spawn(train_worker, args=())
             """;
     }
 
@@ -760,9 +867,9 @@ public static class TrainingConfigEmitter
         return $$"""
             #!/usr/bin/env python3
             '''
-            LoRA Forge — Cloud TPU ({{p.TpuAcceleratorType}}) Fixed-Resolution FLUX.1 Trainer ({{spec.DisplayName}})
+            LoRA Forge — Multi-Chip Cloud TPU ({{p.TpuAcceleratorType}}) Fixed-Resolution FLUX.1 Trainer ({{spec.DisplayName}})
             Trains a PEFT LoRA on FluxTransformer2DModel using rectified flow matching (CLIP-L + T5-XXL + Flux VAE)
-            in bf16 with fixed {{p.Resolution}}x{{p.Resolution}} inputs so XLA compiles a single static graph.
+            with xmp.spawn multi-chip data parallelism. Exports Haven/sd.cpp-native transformer.*.lora_down/up + .alpha weights.
             '''
             import json
             import math
@@ -772,9 +879,13 @@ public static class TrainingConfigEmitter
             import torch
             import torch.nn.functional as F
             import torch_xla.core.xla_model as xm
+            import torch_xla.distributed.parallel_loader as pl
+            import torch_xla.distributed.xla_multiprocessing as xmp
+            import torch_xla.runtime as xr
             from PIL import Image, ImageOps
             from safetensors.torch import save_file
             from torch.utils.data import DataLoader, Dataset
+            from torch.utils.data.distributed import DistributedSampler
             from torchvision import transforms
             from diffusers import AutoencoderKL, FluxTransformer2DModel
             from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
@@ -790,6 +901,7 @@ public static class TrainingConfigEmitter
             BATCH_SIZE = {{p.BatchSize}}
             GRAD_ACCUM = {{Math.Max(1, p.GradientAccumulation)}}
             EPOCHS = {{p.Epochs}}
+            SAVE_EVERY_N_EPOCHS = int(os.environ.get("SAVE_EVERY_N_EPOCHS", "2"))
             LR = {{p.UnetLearningRate.ToString("G", CultureInfo.InvariantCulture)}}
             WARMUP_STEPS = {{warmup}}
             LORA_RANK = {{p.NetworkDim}}
@@ -822,6 +934,8 @@ public static class TrainingConfigEmitter
                     return pix, c_ids, t_ids
 
 
+            {{SharedHavenLoraExportPython}}
+
             def pack_latents(latents: torch.Tensor) -> torch.Tensor:
                 b, c, h, w = latents.shape
                 latents = latents.view(b, c, h // 2, 2, w // 2, 2)
@@ -843,8 +957,27 @@ public static class TrainingConfigEmitter
                 return max(0.05, 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
 
 
-            def main():
+            def build_metadata(global_step: int) -> dict:
+                return {
+                    "modelspec.title": PROJECT_NAME,
+                    "modelspec.architecture": "{{spec.ModelSpecArch}}",
+                    "modelspec.trigger_phrase": TRIGGER_WORD,
+                    "modelspec.resolution": f"{RESOLUTION}x{RESOLUTION}",
+                    "ss_output_name": PROJECT_NAME,
+                    "ss_sd_model_name": MODEL_ID,
+                    "ss_base_model_version": "{{spec.HavenBaseModel}}",
+                    "ss_network_dim": str(LORA_RANK),
+                    "ss_network_alpha": str(LORA_ALPHA),
+                    "ss_steps": str(global_step),
+                    "ss_optimizer": "AdamW (torch_xla)",
+                }
+
+
+            def train_worker(rank: int):
                 device = xm.xla_device()
+                world_size = xr.world_size()
+                ordinal = xr.global_ordinal()
+
                 clip_tok = CLIPTokenizer.from_pretrained(MODEL_ID, subfolder="tokenizer")
                 t5_tok = T5TokenizerFast.from_pretrained(MODEL_ID, subfolder="tokenizer_2")
                 clip_enc = CLIPTextModel.from_pretrained(MODEL_ID, subfolder="text_encoder", torch_dtype=torch.bfloat16).to(device).eval()
@@ -863,8 +996,9 @@ public static class TrainingConfigEmitter
                 ds = FixedResFluxDataset(DATA_DIR, META_JSONL, clip_tok, t5_tok)
                 if len(ds) == 0:
                     raise RuntimeError(f"Empty dataset in {META_JSONL}")
-                eff_bs = min(BATCH_SIZE, len(ds))
-                loader = DataLoader(ds, batch_size=eff_bs, shuffle=True, drop_last=len(ds) >= eff_bs)
+                sampler = DistributedSampler(ds, num_replicas=world_size, rank=ordinal, shuffle=True)
+                eff_bs = min(BATCH_SIZE, max(1, len(ds) // max(1, world_size)))
+                loader = DataLoader(ds, batch_size=eff_bs, sampler=sampler, drop_last=len(ds) >= eff_bs * world_size)
 
                 total_opt_steps = max(1, math.ceil(len(loader) / GRAD_ACCUM) * EPOCHS)
                 optimizer = torch.optim.AdamW(transformer.parameters(), lr=LR, weight_decay=1e-2)
@@ -876,17 +1010,20 @@ public static class TrainingConfigEmitter
                 txt_ids = torch.zeros(T5_MAX_LEN, 3, device=device, dtype=torch.bfloat16)
                 shift_factor = getattr(vae.config, "shift_factor", 0.0) or 0.0
 
-                OUT_DIR.mkdir(parents=True, exist_ok=True)
+                if xm.is_master_ordinal():
+                    OUT_DIR.mkdir(parents=True, exist_ok=True)
+                xm.rendezvous("init")
+
                 global_step = 0
                 last_loss = 0.0
                 optimizer.zero_grad()
 
                 for epoch in range(EPOCHS):
-                    for step_idx, (pixels, c_ids, t_ids) in enumerate(loader, 1):
+                    sampler.set_epoch(epoch)
+                    para_loader = pl.MpDeviceLoader(loader, device)
+                    for step_idx, (pixels, c_ids, t_ids) in enumerate(para_loader, 1):
                         bsz = pixels.shape[0]
-                        pixels = pixels.to(device=device, dtype=torch.bfloat16)
-                        c_ids = c_ids.to(device=device)
-                        t_ids = t_ids.to(device=device)
+                        pixels = pixels.to(dtype=torch.bfloat16)
 
                         with torch.no_grad():
                             latents = (vae.encode(pixels).latent_dist.sample() - shift_factor) * vae.config.scaling_factor
@@ -923,29 +1060,23 @@ public static class TrainingConfigEmitter
                             optimizer.zero_grad()
                             global_step += 1
 
-                    xm.master_print(f"Epoch {epoch + 1}/{EPOCHS} step={global_step} loss={last_loss:.5f}")
+                    xm.master_print(f"Epoch {epoch + 1}/{EPOCHS} chips={world_size} step={global_step} loss={last_loss:.5f}")
+                    if SAVE_EVERY_N_EPOCHS > 0 and (epoch + 1) % SAVE_EVERY_N_EPOCHS == 0 and (epoch + 1) < EPOCHS:
+                        xm.rendezvous(f"ckpt_{epoch + 1}")
+                        if xm.is_master_ordinal():
+                            ckpt = OUT_DIR / f"{PROJECT_NAME}_e{epoch + 1:02d}.safetensors"
+                            export_haven_lora_safetensors(transformer, ckpt, "transformer", LORA_ALPHA, torch.bfloat16, build_metadata(global_step))
+                            xm.master_print(f"Saved epoch checkpoint: {ckpt}")
 
-                cpu_state = {k: v.detach().to("cpu", dtype=torch.bfloat16).contiguous() for k, v in get_peft_model_state_dict(transformer).items()}
-                metadata = {
-                    "modelspec.title": PROJECT_NAME,
-                    "modelspec.architecture": "{{spec.ModelSpecArch}}",
-                    "modelspec.trigger_phrase": TRIGGER_WORD,
-                    "modelspec.resolution": f"{RESOLUTION}x{RESOLUTION}",
-                    "ss_output_name": PROJECT_NAME,
-                    "ss_sd_model_name": MODEL_ID,
-                    "ss_base_model_version": "{{spec.HavenBaseModel}}",
-                    "ss_network_dim": str(LORA_RANK),
-                    "ss_network_alpha": str(LORA_ALPHA),
-                    "ss_steps": str(global_step),
-                    "ss_optimizer": "AdamW (torch_xla)",
-                }
-                save_file(cpu_state, str(OUT_DIR / f"{PROJECT_NAME}.safetensors"), metadata=metadata)
-                transformer.to("cpu").save_pretrained(OUT_DIR / "peft_checkpoint")
-                xm.master_print(f"Saved Haven-ready FLUX SafeTensors LoRA to {OUT_DIR / f'{PROJECT_NAME}.safetensors'}")
+                xm.rendezvous("final_save")
+                if xm.is_master_ordinal():
+                    final_path = OUT_DIR / f"{PROJECT_NAME}.safetensors"
+                    export_haven_lora_safetensors(transformer, final_path, "transformer", LORA_ALPHA, torch.bfloat16, build_metadata(global_step))
+                    xm.master_print(f"Saved Haven-ready FLUX SafeTensors LoRA to {final_path}")
 
 
             if __name__ == "__main__":
-                main()
+                xmp.spawn(train_worker, args=())
             """;
     }
 }

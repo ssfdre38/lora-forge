@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace LoraForge.Core;
 
-/// <summary>Headless CLI entrypoint for LoRA Forge dataset scanning, prep, auto-captioning, config emission, and SafeTensors inspection.</summary>
+/// <summary>Headless CLI entrypoint for LoRA Forge dataset scanning, prep, auto-captioning, tag hygiene, config emission, Haven checks, and SafeTensors inspection.</summary>
 public static class Program
 {
     public static int Main(string[] args)
@@ -24,8 +24,10 @@ public static class Program
                 "scan" => RunScan(rest),
                 "prep" => RunPrep(rest),
                 "caption" => RunCaptionAsync(rest).GetAwaiter().GetResult(),
+                "tags" => RunTags(rest),
                 "emit" => RunEmit(rest),
                 "inspect" => RunInspect(rest),
+                "haven-check" => RunHavenCheckAsync(rest).GetAwaiter().GetResult(),
                 _ => UnknownCommand(cmd)
             };
         }
@@ -184,54 +186,126 @@ public static class Program
         return summary.FailedCount > 0 && summary.CaptionedCount == 0 ? 1 : 0;
     }
 
+    private static int RunTags(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: lora-forge tags <dataset_dir> [--top 30] [--prepend word] [--strip \"a,b\"] [--strip-noise] [--replace \"old=new;c=d\"] [--spaces] [--no-dedupe] [--dry-run]");
+            return 2;
+        }
+
+        string dir = args[0];
+        string prepend = GetStringArg(args, "--prepend", "");
+        string stripRaw = GetStringArg(args, "--strip", "");
+        bool stripNoise = HasFlag(args, "--strip-noise");
+        string replaceRaw = GetStringArg(args, "--replace", "");
+        bool spaces = HasFlag(args, "--spaces");
+        bool mutate = !string.IsNullOrWhiteSpace(prepend) || !string.IsNullOrWhiteSpace(stripRaw) || stripNoise || !string.IsNullOrWhiteSpace(replaceRaw) || spaces;
+
+        if (!mutate)
+        {
+            int top = GetIntArg(args, "--top", 25);
+            var report = CaptionCurator.Analyze(dir, top);
+            Console.WriteLine($"LoRA Forge Tag Analytics: {report.RootDirectory}");
+            Console.WriteLine($"  Caption Files       : {report.CaptionFileCount:N0} (Empty: {report.EmptyCaptionCount:N0})");
+            Console.WriteLine($"  Unique Tags         : {report.UniqueTagCount:N0} ({report.TotalTagOccurrences:N0} total occurrences)");
+            if (report.DetectedNoiseTags.Count > 0)
+            {
+                Console.WriteLine("  Detected Noise Tags : " + string.Join(", ",
+                    report.DetectedNoiseTags.Select(t => $"{t.Tag}({t.Count})")));
+            }
+            Console.WriteLine($"  Top {Math.Min(top, report.TopTags.Count)} Tags:");
+            foreach (var item in report.TopTags)
+            {
+                Console.WriteLine($"    {item.Tag,-32} {item.Count,6:N0}  ({item.CoveragePercent,5:0.0}%)");
+            }
+            return 0;
+        }
+
+        var stripList = new List<string>(CaptionCurator.ParseTags(stripRaw));
+        if (stripNoise)
+        {
+            stripList.AddRange(CaptionCurator.DefaultNoiseTags);
+        }
+
+        var replaceMap = ParseReplacePairs(replaceRaw);
+        var summary = CaptionCurator.ApplyMutations(new TagMutationOptions
+        {
+            RootDirectory = dir,
+            EnsureTriggerPrefix = prepend,
+            StripTags = stripList,
+            ReplaceTags = replaceMap,
+            ReplaceUnderscoresWithSpaces = spaces,
+            DeduplicateTags = !HasFlag(args, "--no-dedupe"),
+            SyncMetadataJsonl = !HasFlag(args, "--no-sync"),
+            DryRun = HasFlag(args, "--dry-run")
+        });
+
+        Console.WriteLine(summary.DryRun ? "[DRY RUN] LoRA Forge Tag Hygiene Summary:" : "LoRA Forge Tag Hygiene Complete:");
+        Console.WriteLine($"  Captions Scanned    : {summary.FilesScanned:N0} | Modified: {summary.FilesModified:N0}");
+        Console.WriteLine($"  Removed / Replaced  : {summary.TagsRemoved:N0} removed | {summary.TagsReplaced:N0} replaced | {summary.TriggersPrepended:N0} triggers prepended");
+        Console.WriteLine($"  metadata.jsonl Sync : {(summary.MetadataJsonlSynced ? "Updated" : "N/A")}");
+        return 0;
+    }
+
     private static int RunEmit(string[] args)
     {
         if (args.Length < 1)
         {
-            Console.Error.WriteLine("Usage: lora-forge emit <output_dir> [--name my_lora] [--trigger concept] [--arch sd15|sdxl|ponyxl|flux1] [--backend cuda|tpu] [--images 200] [--repeats 5] [--epochs 10] [--batch 4] [--grad-accum 1] [--rank 32] [--alpha 16] [--tpu-type v5litepod-1] [--gcp-project ID] [--gcp-zone ZONE] [--gcs-bucket gs://...] [--no-spot] [--no-autocap] [--no-sidecar]");
+            Console.Error.WriteLine("Usage: lora-forge emit <output_dir> [--profile project.loraforge.json] [--name my_lora] [--trigger concept] [--arch sd15|sdxl|ponyxl|flux1] [--backend cuda|tpu] [--images 200] [--tpu-type v6e-4]");
             return 2;
         }
 
         string outDir = args[0];
-        BaseModelArch arch = GetStringArg(args, "--arch", "sdxl").ToLowerInvariant() switch
+        string profilePath = GetStringArg(args, "--profile", "");
+        TrainingProfile profile;
+
+        if (!string.IsNullOrWhiteSpace(profilePath))
         {
-            "sd15" => BaseModelArch.Sd15,
-            "pony" or "ponyxl" => BaseModelArch.PonyXl,
-            "flux" or "flux1" => BaseModelArch.Flux1,
-            _ => BaseModelArch.Sdxl
-        };
-
-        ComputeTarget backend = GetStringArg(args, "--backend", "cuda").Equals("tpu", StringComparison.OrdinalIgnoreCase)
-            ? ComputeTarget.CloudTpuXla
-            : ComputeTarget.CudaSdScripts;
-
-        var defaults = TrainingConfigEmitter.CreateDefaultProfile(
-            arch,
-            backend,
-            GetStringArg(args, "--name", "lora_model_v1"),
-            GetStringArg(args, "--trigger", "concept_style"));
-
-        var profile = defaults with
+            profile = ProjectProfileStore.Load(profilePath).Training;
+        }
+        else
         {
-            BaseModelId = GetStringArg(args, "--base-model", defaults.BaseModelId),
-            ImageCount = GetIntArg(args, "--images", 200),
-            Epochs = GetIntArg(args, "--epochs", 10),
-            Repeats = GetIntArg(args, "--repeats", 5),
-            BatchSize = GetIntArg(args, "--batch", defaults.BatchSize),
-            GradientAccumulation = GetIntArg(args, "--grad-accum", defaults.GradientAccumulation),
-            NetworkDim = GetIntArg(args, "--rank", defaults.NetworkDim),
-            NetworkAlpha = GetIntArg(args, "--alpha", defaults.NetworkAlpha),
-            Resolution = GetIntArg(args, "--res", defaults.Resolution),
-            UnetLearningRate = GetDoubleArg(args, "--lr", defaults.UnetLearningRate),
-            TextEncoderLearningRate = GetDoubleArg(args, "--te-lr", defaults.TextEncoderLearningRate),
-            GcpProjectId = GetStringArg(args, "--gcp-project", defaults.GcpProjectId),
-            GcpZone = GetStringArg(args, "--gcp-zone", defaults.GcpZone),
-            GcsBucketUri = GetStringArg(args, "--gcs-bucket", defaults.GcsBucketUri),
-            TpuAcceleratorType = GetStringArg(args, "--tpu-type", defaults.TpuAcceleratorType),
-            UseSpotTpu = !HasFlag(args, "--no-spot"),
-            EmitCloudAutoCaptioner = !HasFlag(args, "--no-autocap"),
-            EmitHavenSidecar = !HasFlag(args, "--no-sidecar")
-        };
+            BaseModelArch arch = GetStringArg(args, "--arch", "sdxl").ToLowerInvariant() switch
+            {
+                "sd15" => BaseModelArch.Sd15,
+                "pony" or "ponyxl" => BaseModelArch.PonyXl,
+                "flux" or "flux1" => BaseModelArch.Flux1,
+                _ => BaseModelArch.Sdxl
+            };
+
+            ComputeTarget backend = GetStringArg(args, "--backend", "cuda").Equals("tpu", StringComparison.OrdinalIgnoreCase)
+                ? ComputeTarget.CloudTpuXla
+                : ComputeTarget.CudaSdScripts;
+
+            var defaults = TrainingConfigEmitter.CreateDefaultProfile(
+                arch,
+                backend,
+                GetStringArg(args, "--name", "lora_model_v1"),
+                GetStringArg(args, "--trigger", "concept_style"));
+
+            profile = defaults with
+            {
+                BaseModelId = GetStringArg(args, "--base-model", defaults.BaseModelId),
+                ImageCount = GetIntArg(args, "--images", 200),
+                Epochs = GetIntArg(args, "--epochs", 10),
+                Repeats = GetIntArg(args, "--repeats", 5),
+                BatchSize = GetIntArg(args, "--batch", defaults.BatchSize),
+                GradientAccumulation = GetIntArg(args, "--grad-accum", defaults.GradientAccumulation),
+                NetworkDim = GetIntArg(args, "--rank", defaults.NetworkDim),
+                NetworkAlpha = GetIntArg(args, "--alpha", defaults.NetworkAlpha),
+                Resolution = GetIntArg(args, "--res", defaults.Resolution),
+                UnetLearningRate = GetDoubleArg(args, "--lr", defaults.UnetLearningRate),
+                TextEncoderLearningRate = GetDoubleArg(args, "--te-lr", defaults.TextEncoderLearningRate),
+                GcpProjectId = GetStringArg(args, "--gcp-project", defaults.GcpProjectId),
+                GcpZone = GetStringArg(args, "--gcp-zone", defaults.GcpZone),
+                GcsBucketUri = GetStringArg(args, "--gcs-bucket", defaults.GcsBucketUri),
+                TpuAcceleratorType = GetStringArg(args, "--tpu-type", defaults.TpuAcceleratorType),
+                UseSpotTpu = !HasFlag(args, "--no-spot"),
+                EmitCloudAutoCaptioner = !HasFlag(args, "--no-autocap"),
+                EmitHavenSidecar = !HasFlag(args, "--no-sidecar")
+            };
+        }
 
         TrainingPlan plan = TrainingConfigEmitter.BuildPlan(profile);
         TrainingConfigEmitter.WritePlanToDirectory(plan, outDir);
@@ -265,6 +339,11 @@ public static class Program
         }
         Console.WriteLine($"  Sibling Sidecar     : {info.SidecarPath ?? "None"}");
 
+        foreach (string warn in info.CompatibilityWarnings)
+        {
+            Console.WriteLine($"  [WARN] {warn}");
+        }
+
         if (HasFlag(args, "--write-sidecar"))
         {
             string written = SafeTensorsInspector.WriteHavenSidecar(
@@ -276,6 +355,44 @@ public static class Program
         return 0;
     }
 
+    private static async Task<int> RunHavenCheckAsync(string[] args)
+    {
+        string url = GetStringArg(args, "--url", "http://127.0.0.1:1234");
+        var snap = await HavenBridgeClient.ProbeTelemetryAsync(url).ConfigureAwait(false);
+        if (!snap.IsReachable)
+        {
+            Console.Error.WriteLine($"Haven Diffusion unreachable at {snap.ServerUrl}: {snap.ErrorMessage}");
+            return 1;
+        }
+
+        Console.WriteLine($"Haven Diffusion Online: {snap.ServerUrl}");
+        Console.WriteLine($"  Active Checkpoint   : {snap.ActiveModel ?? "N/A"} ({snap.ActiveArchitecture ?? "?"})");
+        Console.WriteLine($"  Discovered LoRAs    : {snap.DiscoveredLoras.Count:N0}");
+        foreach (var l in snap.DiscoveredLoras)
+        {
+            string trigs = l.Triggers.Count > 0 ? string.Join(", ", l.Triggers) : "none";
+            Console.WriteLine($"    - {l.Name,-34} [{l.BaseArch ?? "?",-5}] wt={l.RecommendedWeight:0.00} triggers=({trigs})");
+        }
+        return 0;
+    }
+
+    public static Dictionary<string, string> ParseReplacePairs(string raw)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(raw)) return map;
+        foreach (string pair in raw.Split([';', '\r', '\n', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            int eq = pair.IndexOf('=');
+            if (eq > 0)
+            {
+                string k = pair[..eq].Trim();
+                string v = pair[(eq + 1)..].Trim();
+                if (k.Length > 0) map[k] = v;
+            }
+        }
+        return map;
+    }
+
     private static int UnknownCommand(string cmd)
     {
         Console.Error.WriteLine($"Unknown command '{cmd}'. Run --help for usage.");
@@ -285,13 +402,15 @@ public static class Program
     private static void PrintUsage()
     {
         Console.WriteLine("""
-            LoRA Forge — Zero-Bloat Diffusion Dataset Prep, Auto-Caption & Cloud Training CLI (.NET 10)
+            LoRA Forge — Zero-Bloat Diffusion Dataset Prep, Tag Hygiene, Auto-Caption & Cloud Training CLI (.NET 10)
             Commands:
-              scan    <dir> [--res 512|1024] [--min-side 384] [--max-aspect 2.2] [--no-hash] [--json]
-              prep    <src> <dst> [--trigger word] [--repeats 5] [--res 512] [--flat] [--hardlink] [--dry-run]
-              caption <dir> [--endpoint http://127.0.0.1:11434] [--model llava] [--trigger word] [--concurrency 2] [--overwrite]
-              emit    <out_dir> [--name lora_v1] [--trigger word] [--arch sd15|sdxl|ponyxl|flux1] [--backend cuda|tpu] [--images 200]
-              inspect <adapter.safetensors> [--write-sidecar] [--trigger word]
+              scan        <dir> [--res 512|1024] [--min-side 384] [--max-aspect 2.2] [--no-hash] [--json]
+              prep        <src> <dst> [--trigger word] [--repeats 5] [--res 512] [--flat] [--hardlink] [--dry-run]
+              caption     <dir> [--endpoint http://127.0.0.1:11434] [--model llava] [--trigger word] [--concurrency 2] [--overwrite]
+              tags        <dir> [--top 25] [--prepend word] [--strip "a,b"] [--strip-noise] [--replace "old=new"] [--spaces] [--dry-run]
+              emit        <out_dir> [--profile file.loraforge.json] [--name lora_v1] [--arch sd15|sdxl|ponyxl|flux1] [--backend cuda|tpu] [--tpu-type v6e-4]
+              inspect     <adapter.safetensors> [--write-sidecar] [--trigger word]
+              haven-check [--url http://127.0.0.1:1234]
             """);
     }
 

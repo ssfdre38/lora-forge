@@ -216,9 +216,82 @@ public sealed record SafeTensorsInspection
     public string? Steps { get; init; }
     public IReadOnlyList<string> Triggers { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> TopTags { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> CompatibilityWarnings { get; init; } = Array.Empty<string>();
     public string? SidecarPath { get; init; }
     public IReadOnlyDictionary<string, string> Metadata { get; init; } = new Dictionary<string, string>();
 }
+
+/// <summary>Aggregated tag statistics across all caption sidecars in a dataset.</summary>
+public sealed record TagAnalyticsReport
+{
+    public required string RootDirectory { get; init; }
+    public int CaptionFileCount { get; init; }
+    public int EmptyCaptionCount { get; init; }
+    public int UniqueTagCount { get; init; }
+    public long TotalTagOccurrences { get; init; }
+    public IReadOnlyList<TagFrequencyItem> TopTags { get; init; } = Array.Empty<TagFrequencyItem>();
+    public IReadOnlyList<TagFrequencyItem> DetectedNoiseTags { get; init; } = Array.Empty<TagFrequencyItem>();
+}
+
+/// <summary>Single tag count and dataset coverage percentage.</summary>
+public readonly record struct TagFrequencyItem(string Tag, int Count, double CoveragePercent);
+
+/// <summary>Bulk caption cleaning and transformation options.</summary>
+public sealed record TagMutationOptions
+{
+    public required string RootDirectory { get; init; }
+    public string? EnsureTriggerPrefix { get; init; }
+    public IReadOnlyList<string> StripTags { get; init; } = Array.Empty<string>();
+    public IReadOnlyDictionary<string, string> ReplaceTags { get; init; } = new Dictionary<string, string>();
+    public bool DeduplicateTags { get; init; } = true;
+    public bool ReplaceUnderscoresWithSpaces { get; init; } = false;
+    public bool SyncMetadataJsonl { get; init; } = true;
+    public bool DryRun { get; init; } = false;
+}
+
+/// <summary>Summary returned after bulk caption hygiene operations.</summary>
+public sealed record TagMutationSummary
+{
+    public int FilesScanned { get; init; }
+    public int FilesModified { get; init; }
+    public int TagsRemoved { get; init; }
+    public int TagsReplaced { get; init; }
+    public int TriggersPrepended { get; init; }
+    public bool MetadataJsonlSynced { get; init; }
+    public bool DryRun { get; init; }
+}
+
+/// <summary>Serializable LoRA Forge workspace project file (.loraforge.json).</summary>
+public sealed record LoraForgeProjectFile
+{
+    public int SchemaVersion { get; init; } = 1;
+    public DateTimeOffset SavedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+    public string DatasetDirectory { get; init; } = "";
+    public string StagedOutputDirectory { get; init; } = "";
+    public string HavenServerUrl { get; init; } = "http://127.0.0.1:1234";
+    public DatasetScanOptions Scan { get; init; } = new();
+    public DatasetPrepOptions Prep { get; init; } = new() { SourceDirectory = "", OutputDirectory = "" };
+    public AutoCaptionOptions AutoCaption { get; init; } = new() { DatasetDirectory = "" };
+    public TrainingProfile Training { get; init; } = new() { ProjectName = "lora_model_v1", TriggerWord = "concept_style" };
+}
+
+/// <summary>Telemetry snapshot fetched from a live Haven Diffusion (sd-server) instance.</summary>
+public sealed record HavenTelemetrySnapshot
+{
+    public required string ServerUrl { get; init; }
+    public bool IsReachable { get; init; }
+    public string? ActiveModel { get; init; }
+    public string? ActiveArchitecture { get; init; }
+    public string? ErrorMessage { get; init; }
+    public IReadOnlyList<HavenLoraInfo> DiscoveredLoras { get; init; } = Array.Empty<HavenLoraInfo>();
+}
+
+/// <summary>LoRA entry reported by Haven Diffusion /api/telemetry.</summary>
+public sealed record HavenLoraInfo(
+    string Name,
+    string? BaseArch,
+    double RecommendedWeight,
+    IReadOnlyList<string> Triggers);
 
 /// <summary>Configuration for local/remote vision-model batch auto-captioning (Ollama or OpenAI-compatible VLM).</summary>
 public sealed record AutoCaptionOptions

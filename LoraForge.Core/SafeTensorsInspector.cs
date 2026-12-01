@@ -53,6 +53,8 @@ public static class SafeTensorsInspector
         string? keyArch = null;
         bool sawFluxBlocks = false;
         bool sawTe2 = false;
+        bool sawRawPeftPrefix = false;
+        bool sawAlphaScalar = false;
         int maxCrossAttnInDim = 0;
 
         foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
@@ -72,11 +74,27 @@ public static class SafeTensorsInspector
             tensorCount++;
 
             string name = prop.Name;
+            if (name.StartsWith("base_model.model.", StringComparison.OrdinalIgnoreCase))
+            {
+                sawRawPeftPrefix = true;
+            }
+            if (name.EndsWith(".alpha", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".scale", StringComparison.OrdinalIgnoreCase))
+            {
+                sawAlphaScalar = true;
+            }
             if (name.Contains("double_blocks", StringComparison.OrdinalIgnoreCase) ||
                 name.Contains("single_blocks", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("transformer_blocks", StringComparison.OrdinalIgnoreCase) ||
                 name.Contains("lora_flux", StringComparison.OrdinalIgnoreCase))
             {
-                sawFluxBlocks = true;
+                if (name.Contains("double_blocks", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("single_blocks", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("single_transformer_blocks", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("lora_flux", StringComparison.OrdinalIgnoreCase))
+                {
+                    sawFluxBlocks = true;
+                }
             }
             if (name.Contains("lora_te2", StringComparison.OrdinalIgnoreCase) ||
                 name.Contains("text_encoder_2", StringComparison.OrdinalIgnoreCase) ||
@@ -184,6 +202,20 @@ public static class SafeTensorsInspector
             inferredRank ?? 0,
             networkAlpha ?? 0);
 
+        var warnings = new List<string>();
+        if (sawRawPeftPrefix)
+        {
+            warnings.Add("Raw PEFT 'base_model.model.*' tensor prefix detected — Haven Diffusion / stable-diffusion.cpp requires 'unet.*' or 'transformer.*' prefixes (otherwise tensors are silently skipped).");
+        }
+        if (!sawAlphaScalar && !metadata.ContainsKey("alpha") && networkAlpha.HasValue && inferredRank.HasValue && Math.Abs(networkAlpha.Value - inferredRank.Value) > 0.001)
+        {
+            warnings.Add($"No per-tensor .alpha scalars or top-level 'alpha' metadata found (dim={inferredRank}, ss_network_alpha={networkAlpha}) — some loaders default alpha=rank.");
+        }
+        if (string.IsNullOrEmpty(detectedArch))
+        {
+            warnings.Add("Base architecture could not be inferred from metadata or tensor keys — write a Haven .json sidecar with 'baseModel' to prevent mismatch errors.");
+        }
+
         return new SafeTensorsInspection
         {
             FilePath = fullPath,
@@ -202,6 +234,7 @@ public static class SafeTensorsInspector
             Steps = metadata.GetValueOrDefault("ss_steps") ?? metadata.GetValueOrDefault("ss_max_train_steps"),
             Triggers = triggers,
             TopTags = topTags,
+            CompatibilityWarnings = warnings,
             SidecarPath = sidecarPath,
             Metadata = metadata
         };

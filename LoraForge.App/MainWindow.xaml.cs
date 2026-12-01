@@ -16,6 +16,7 @@ public partial class MainWindow : Window
 
     private DatasetAuditReport? _lastReport;
     private SafeTensorsInspection? _lastInspection;
+    private TagAnalyticsReport? _lastTagReport;
     private IReadOnlyDictionary<string, string> _lastEmittedFiles = new Dictionary<string, string>();
     private List<EntryGridRow> _allGridRows = new();
     private CancellationTokenSource? _activeCts;
@@ -77,6 +78,7 @@ public partial class MainWindow : Window
         if (!_isLoaded) return;
         ViewScan.Visibility = NavScan.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         ViewPrep.Visibility = NavPrep.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        ViewTags.Visibility = NavTags.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         ViewEmit.Visibility = NavEmit.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         ViewInspect.Visibility = NavInspect.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -99,6 +101,10 @@ public partial class MainWindow : Window
             InspectPathBox.Text = target;
             NavInspect.IsChecked = true;
             InspectAdapter(target);
+        }
+        else if (target.EndsWith(".loraforge.json", StringComparison.OrdinalIgnoreCase))
+        {
+            LoadProjectFromPath(target);
         }
     }
 
@@ -226,6 +232,10 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(CapTargetDirBox.Text))
         {
             CapTargetDirBox.Text = report.RootDirectory;
+        }
+        if (string.IsNullOrWhiteSpace(TagDirBox.Text))
+        {
+            TagDirBox.Text = report.RootDirectory;
         }
         RefreshEmitPreview();
     }
@@ -428,6 +438,7 @@ public partial class MainWindow : Window
             if (!summary.DryRun)
             {
                 CapTargetDirBox.Text = summary.OutputTrainDirectory;
+                TagDirBox.Text = summary.OutputTrainDirectory;
             }
             EmitImagesBox.Text = Math.Max(1, summary.ExportedImages).ToString();
             EmitRepeatsBox.Text = opts.Repeats.ToString();
@@ -660,8 +671,18 @@ public partial class MainWindow : Window
             _lastInspection = info;
             WriteSidecarBtn.IsEnabled = true;
             DeployHavenBtn.IsEnabled = true;
+            HavenWeightBox.Text = info.RecommendedWeight.ToString("0.00", CultureInfo.InvariantCulture);
 
             var sb = new StringBuilder();
+            if (info.CompatibilityWarnings.Count > 0)
+            {
+                sb.AppendLine("COMPATIBILITY WARNINGS:");
+                foreach (string w in info.CompatibilityWarnings)
+                {
+                    sb.AppendLine($"  [!] {w}");
+                }
+                sb.AppendLine();
+            }
             sb.AppendLine($"File              : {info.FilePath}");
             sb.AppendLine($"File Size         : {LoraForge.Core.Program.FormatSize(info.FileSizeBytes)}");
             sb.AppendLine($"Tensors / Data    : {info.TensorCount:N0} tensors ({LoraForge.Core.Program.FormatSize(info.TotalTensorBytes)})");
@@ -746,6 +767,362 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             MessageBox.Show(ex.Message, "Deploy Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    // ==================== PROJECT PROFILES (.loraforge.json) ====================
+
+    private void SaveProject_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new SaveFileDialog
+        {
+            Filter = "LoRA Forge Project (*.loraforge.json)|*.loraforge.json|JSON (*.json)|*.json",
+            FileName = $"{DatasetPrepEngine.SanitizeFolderToken(EmitNameBox.Text)}.loraforge.json"
+        };
+        if (dlg.ShowDialog() != true) return;
+
+        try
+        {
+            var project = BuildProjectSnapshot();
+            ProjectProfileStore.Save(dlg.FileName, project);
+            StatusText.Text = $"Saved project profile: {dlg.FileName}";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "Save Project Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void LoadProject_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog
+        {
+            Filter = "LoRA Forge Project (*.loraforge.json)|*.loraforge.json|JSON (*.json)|*.json"
+        };
+        if (dlg.ShowDialog() == true)
+        {
+            LoadProjectFromPath(dlg.FileName);
+        }
+    }
+
+    private LoraForgeProjectFile BuildProjectSnapshot()
+    {
+        int scanRes = int.TryParse((ScanTargetResBox.SelectedItem as ComboBoxItem)?.Content?.ToString(), out int sr) ? sr : 512;
+        int minSide = int.TryParse(ScanMinSideBox.Text, out int ms) ? ms : 384;
+        double maxAr = double.TryParse(ScanMaxAspectBox.Text, CultureInfo.InvariantCulture, out double ar) ? ar : 2.2;
+
+        BaseModelArch arch = GetSelectedArch();
+        ComputeTarget backend = GetSelectedBackend();
+        var defaults = TrainingConfigEmitter.CreateDefaultProfile(arch, backend, EmitNameBox.Text.Trim(), EmitTriggerBox.Text.Trim());
+
+        return new LoraForgeProjectFile
+        {
+            DatasetDirectory = ScanDirBox.Text.Trim(),
+            StagedOutputDirectory = PrepOutDirBox.Text.Trim(),
+            HavenServerUrl = HavenUrlBox.Text.Trim(),
+            Scan = new DatasetScanOptions
+            {
+                TargetResolution = scanRes,
+                MinShortSide = minSide,
+                MaxAspectRatio = maxAr,
+                ComputeContentHashes = ScanHashCheck.IsChecked == true
+            },
+            Prep = new DatasetPrepOptions
+            {
+                SourceDirectory = ScanDirBox.Text.Trim(),
+                OutputDirectory = PrepOutDirBox.Text.Trim(),
+                TriggerWord = PrepTriggerBox.Text.Trim(),
+                Repeats = int.TryParse(PrepRepeatsBox.Text, out int rep) ? Math.Max(1, rep) : 5,
+                UseKohyaFolderLayout = PrepLayoutBox.SelectedIndex == 0,
+                HardlinkWhenPossible = PrepHardlink.IsChecked == true,
+                PreserveExistingCaptions = PrepPreserveCaptions.IsChecked == true,
+                NormalizeSubfolderTags = PrepSubfolderTags.IsChecked == true,
+                DefaultFallbackTags = PrepFallbackTagsBox.Text.Trim(),
+                IncludeLowResolution = PrepIncludeLowRes.IsChecked == true,
+                IncludeExtremeAspect = PrepIncludeAspect.IsChecked == true,
+                IncludeDuplicates = PrepIncludeDupes.IsChecked == true
+            },
+            AutoCaption = new AutoCaptionOptions
+            {
+                DatasetDirectory = CapTargetDirBox.Text.Trim(),
+                EndpointUrl = CapEndpointBox.Text.Trim(),
+                ModelName = CapModelBox.Text.Trim(),
+                TriggerWord = PrepTriggerBox.Text.Trim(),
+                MaxConcurrency = int.TryParse(CapConcurrencyBox.Text, out int cc) ? Math.Clamp(cc, 1, 16) : 2,
+                MaxImages = int.TryParse(CapMaxBox.Text, out int mx) ? Math.Max(0, mx) : 0,
+                OverwriteExisting = CapOverwriteCheck.IsChecked == true
+            },
+            Training = defaults with
+            {
+                BaseModelId = string.IsNullOrWhiteSpace(EmitBaseModelBox.Text) ? defaults.BaseModelId : EmitBaseModelBox.Text.Trim(),
+                ImageCount = int.TryParse(EmitImagesBox.Text, out int imgs) ? Math.Max(1, imgs) : 200,
+                Repeats = int.TryParse(EmitRepeatsBox.Text, out int er) ? Math.Max(1, er) : 5,
+                Epochs = int.TryParse(EmitEpochsBox.Text, out int ep) ? Math.Max(1, ep) : 10,
+                BatchSize = int.TryParse(EmitBatchBox.Text, out int bs) ? Math.Max(1, bs) : 4,
+                GradientAccumulation = int.TryParse(EmitGradAccumBox.Text, out int ga) ? Math.Max(1, ga) : 1,
+                Resolution = int.TryParse(EmitResBox.Text, out int r) ? Math.Clamp(r, 256, 2048) : defaults.Resolution,
+                NetworkDim = int.TryParse(EmitRankBox.Text, out int rk) ? Math.Max(4, rk) : defaults.NetworkDim,
+                NetworkAlpha = int.TryParse(EmitAlphaBox.Text, out int al) ? Math.Max(1, al) : defaults.NetworkAlpha,
+                UnetLearningRate = double.TryParse(EmitLrBox.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double lr) && lr > 0 ? lr : defaults.UnetLearningRate,
+                TextEncoderLearningRate = double.TryParse(EmitTeLrBox.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double telr) && telr > 0 ? telr : defaults.TextEncoderLearningRate,
+                GcpProjectId = EmitGcpProjBox.Text.Trim(),
+                GcpZone = EmitGcpZoneBox.Text.Trim(),
+                TpuAcceleratorType = EmitTpuTypeBox.Text.Trim(),
+                GcsBucketUri = EmitGcsBucketBox.Text.Trim(),
+                UseSpotTpu = EmitSpotCheck.IsChecked == true,
+                EmitCloudAutoCaptioner = EmitAutoCapCheck.IsChecked == true,
+                EmitHavenSidecar = EmitHavenSidecarCheck.IsChecked == true
+            }
+        };
+    }
+
+    private void LoadProjectFromPath(string filePath)
+    {
+        try
+        {
+            var proj = ProjectProfileStore.Load(filePath);
+            _isLoaded = false;
+
+            ScanDirBox.Text = proj.DatasetDirectory;
+            PrepOutDirBox.Text = proj.StagedOutputDirectory;
+            TagDirBox.Text = !string.IsNullOrWhiteSpace(proj.StagedOutputDirectory) ? proj.StagedOutputDirectory : proj.DatasetDirectory;
+            HavenUrlBox.Text = string.IsNullOrWhiteSpace(proj.HavenServerUrl) ? "http://127.0.0.1:1234" : proj.HavenServerUrl;
+
+            ScanTargetResBox.SelectedIndex = proj.Scan.TargetResolution switch { 768 => 1, >= 1024 => 2, _ => 0 };
+            ScanMinSideBox.Text = proj.Scan.MinShortSide.ToString();
+            ScanMaxAspectBox.Text = proj.Scan.MaxAspectRatio.ToString("0.##", CultureInfo.InvariantCulture);
+            ScanHashCheck.IsChecked = proj.Scan.ComputeContentHashes;
+
+            PrepTriggerBox.Text = proj.Prep.TriggerWord;
+            PrepRepeatsBox.Text = proj.Prep.Repeats.ToString();
+            PrepLayoutBox.SelectedIndex = proj.Prep.UseKohyaFolderLayout ? 0 : 1;
+            PrepHardlink.IsChecked = proj.Prep.HardlinkWhenPossible;
+            PrepPreserveCaptions.IsChecked = proj.Prep.PreserveExistingCaptions;
+            PrepSubfolderTags.IsChecked = proj.Prep.NormalizeSubfolderTags;
+            PrepFallbackTagsBox.Text = proj.Prep.DefaultFallbackTags;
+            PrepIncludeLowRes.IsChecked = proj.Prep.IncludeLowResolution;
+            PrepIncludeAspect.IsChecked = proj.Prep.IncludeExtremeAspect;
+            PrepIncludeDupes.IsChecked = proj.Prep.IncludeDuplicates;
+
+            CapTargetDirBox.Text = proj.AutoCaption.DatasetDirectory;
+            CapEndpointBox.Text = proj.AutoCaption.EndpointUrl;
+            CapModelBox.Text = proj.AutoCaption.ModelName;
+            CapConcurrencyBox.Text = proj.AutoCaption.MaxConcurrency.ToString();
+            CapMaxBox.Text = proj.AutoCaption.MaxImages.ToString();
+            CapOverwriteCheck.IsChecked = proj.AutoCaption.OverwriteExisting;
+
+            EmitNameBox.Text = proj.Training.ProjectName;
+            EmitTriggerBox.Text = proj.Training.TriggerWord;
+            EmitArchBox.SelectedIndex = proj.Training.Architecture switch
+            {
+                BaseModelArch.Sd15 => 0,
+                BaseModelArch.PonyXl => 2,
+                BaseModelArch.Flux1 => 3,
+                _ => 1
+            };
+            EmitBackendBox.SelectedIndex = proj.Training.Backend == ComputeTarget.CloudTpuXla ? 1 : 0;
+            EmitBaseModelBox.Text = proj.Training.BaseModelId;
+            EmitImagesBox.Text = proj.Training.ImageCount.ToString();
+            EmitRepeatsBox.Text = proj.Training.Repeats.ToString();
+            EmitEpochsBox.Text = proj.Training.Epochs.ToString();
+            EmitBatchBox.Text = proj.Training.BatchSize.ToString();
+            EmitGradAccumBox.Text = proj.Training.GradientAccumulation.ToString();
+            EmitResBox.Text = proj.Training.Resolution.ToString();
+            EmitRankBox.Text = proj.Training.NetworkDim.ToString();
+            EmitAlphaBox.Text = proj.Training.NetworkAlpha.ToString();
+            EmitLrBox.Text = proj.Training.UnetLearningRate.ToString("G", CultureInfo.InvariantCulture);
+            EmitTeLrBox.Text = proj.Training.TextEncoderLearningRate.ToString("G", CultureInfo.InvariantCulture);
+            EmitGcpProjBox.Text = proj.Training.GcpProjectId;
+            EmitGcpZoneBox.Text = proj.Training.GcpZone;
+            EmitTpuTypeBox.Text = proj.Training.TpuAcceleratorType;
+            EmitGcsBucketBox.Text = proj.Training.GcsBucketUri;
+            EmitSpotCheck.IsChecked = proj.Training.UseSpotTpu;
+            EmitAutoCapCheck.IsChecked = proj.Training.EmitCloudAutoCaptioner;
+            EmitHavenSidecarCheck.IsChecked = proj.Training.EmitHavenSidecar;
+
+            _isLoaded = true;
+            RefreshEmitPreview();
+            StatusText.Text = $"Loaded project profile: {Path.GetFileName(filePath)}";
+        }
+        catch (Exception ex)
+        {
+            _isLoaded = true;
+            MessageBox.Show(ex.Message, "Load Project Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    // ==================== TAG HYGIENE & ANALYTICS ====================
+
+    private void BrowseTagDir_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "Select Directory Containing Caption Sidecars" };
+        if (dlg.ShowDialog() == true) TagDirBox.Text = dlg.FolderName;
+    }
+
+    private async void AnalyzeTags_Click(object sender, RoutedEventArgs e)
+    {
+        string dir = !string.IsNullOrWhiteSpace(TagDirBox.Text) ? TagDirBox.Text.Trim() : ScanDirBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+        {
+            TagSummaryLbl.Text = "Select an existing dataset or staged directory first.";
+            return;
+        }
+        TagDirBox.Text = dir;
+        StatusText.Text = $"Analyzing captions in {dir}...";
+        try
+        {
+            var report = await Task.Run(() => CaptionCurator.Analyze(dir, topN: 200));
+            _lastTagReport = report;
+            TagsGrid.ItemsSource = report.TopTags;
+            string noiseNote = report.DetectedNoiseTags.Count > 0
+                ? $" | Noise detected: {string.Join(", ", report.DetectedNoiseTags.Take(6).Select(t => $"{t.Tag}({t.Count})"))}"
+                : " | No common noise tags detected.";
+            TagSummaryLbl.Text = $"{report.CaptionFileCount:N0} captions ({report.EmptyCaptionCount:N0} empty) | {report.UniqueTagCount:N0} unique tags{noiseNote}";
+            StatusText.Text = $"Tag analysis complete: {report.UniqueTagCount:N0} unique tags across {report.CaptionFileCount:N0} captions.";
+        }
+        catch (Exception ex)
+        {
+            TagSummaryLbl.Text = $"Analysis error: {ex.Message}";
+        }
+    }
+
+    private void LoadNoiseTags_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lastTagReport is not null && _lastTagReport.DetectedNoiseTags.Count > 0)
+        {
+            TagStripBox.Text = string.Join(", ", _lastTagReport.DetectedNoiseTags.Select(t => t.Tag));
+        }
+        else
+        {
+            TagStripBox.Text = string.Join(", ", CaptionCurator.DefaultNoiseTags.OrderBy(t => t));
+        }
+    }
+
+    private async void DryRunTagHygiene_Click(object sender, RoutedEventArgs e) => await RunTagHygieneAsync(dryRun: true);
+    private async void ApplyTagHygiene_Click(object sender, RoutedEventArgs e) => await RunTagHygieneAsync(dryRun: false);
+
+    private async Task RunTagHygieneAsync(bool dryRun)
+    {
+        string dir = TagDirBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+        {
+            TagLogBox.Text = "Specify a valid directory containing .txt / .caption files first.";
+            return;
+        }
+
+        var opts = new TagMutationOptions
+        {
+            RootDirectory = dir,
+            EnsureTriggerPrefix = TagPrependBox.Text.Trim(),
+            StripTags = CaptionCurator.ParseTags(TagStripBox.Text),
+            ReplaceTags = LoraForge.Core.Program.ParseReplacePairs(TagReplaceBox.Text),
+            DeduplicateTags = TagDedupeCheck.IsChecked == true,
+            ReplaceUnderscoresWithSpaces = TagSpacesCheck.IsChecked == true,
+            SyncMetadataJsonl = TagSyncJsonlCheck.IsChecked == true,
+            DryRun = dryRun
+        };
+
+        try
+        {
+            var summary = await Task.Run(() => CaptionCurator.ApplyMutations(opts));
+            TagLogBox.Text = $"""
+                {(summary.DryRun ? "[DRY RUN PREVIEW]" : "[TAG HYGIENE APPLIED]")}
+                Directory          : {dir}
+                Captions Scanned   : {summary.FilesScanned:N0}
+                Captions Modified  : {summary.FilesModified:N0}
+                Tags Removed       : {summary.TagsRemoved:N0}
+                Tags Replaced      : {summary.TagsReplaced:N0}
+                Triggers Prepended : {summary.TriggersPrepended:N0}
+                metadata.jsonl Sync: {(summary.MetadataJsonlSynced ? "Updated" : "Not needed / dry-run")}
+                """;
+            StatusText.Text = summary.DryRun
+                ? $"Tag hygiene dry run: {summary.FilesModified:N0} caption files would change."
+                : $"Updated {summary.FilesModified:N0} caption files ({summary.TagsRemoved:N0} tags removed).";
+            if (!dryRun)
+            {
+                AnalyzeTags_Click(this, new RoutedEventArgs());
+            }
+        }
+        catch (Exception ex)
+        {
+            TagLogBox.Text = $"Tag hygiene error: {ex.Message}";
+        }
+    }
+
+    // ==================== LIVE HAVEN DIFFUSION BRIDGE ====================
+
+    private async void ProbeHaven_Click(object sender, RoutedEventArgs e)
+    {
+        ProbeHavenBtn.IsEnabled = false;
+        string url = HavenUrlBox.Text.Trim();
+        StatusText.Text = $"Probing Haven Diffusion at {url}...";
+        try
+        {
+            var snap = await HavenBridgeClient.ProbeTelemetryAsync(url);
+            if (!snap.IsReachable)
+            {
+                HavenTelemetryBox.Text = $"OFFLINE ({snap.ServerUrl})\n{snap.ErrorMessage}";
+                StatusText.Text = $"Haven Diffusion not reachable at {snap.ServerUrl}.";
+                return;
+            }
+
+            var sb = new StringBuilder();
+            sb.AppendLine($"ONLINE: {snap.ServerUrl}");
+            sb.AppendLine($"Model : {snap.ActiveModel ?? "N/A"} ({snap.ActiveArchitecture ?? "?"})");
+            sb.AppendLine($"LoRAs : {snap.DiscoveredLoras.Count:N0} discovered");
+
+            string? inspectedStem = _lastInspection is not null ? Path.GetFileNameWithoutExtension(_lastInspection.FilePath) : null;
+            foreach (var l in snap.DiscoveredLoras)
+            {
+                bool match = inspectedStem is not null && l.Name.Contains(inspectedStem, StringComparison.OrdinalIgnoreCase);
+                string trigs = l.Triggers.Count > 0 ? string.Join(", ", l.Triggers) : "none";
+                sb.AppendLine($"{(match ? "* " : "  ")}{l.Name} [{l.BaseArch ?? "?"}] wt={l.RecommendedWeight:0.00} ({trigs})");
+            }
+            HavenTelemetryBox.Text = sb.ToString();
+            StatusText.Text = $"Connected to Haven Diffusion ({snap.DiscoveredLoras.Count:N0} LoRAs live).";
+        }
+        finally
+        {
+            ProbeHavenBtn.IsEnabled = true;
+        }
+    }
+
+    private async void HavenSmokeRender_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lastInspection is null)
+        {
+            HavenTelemetryBox.Text = "Inspect a deployed .safetensors LoRA first so LoRA Forge knows which adapter to test.";
+            return;
+        }
+
+        HavenSmokeBtn.IsEnabled = false;
+        string url = HavenUrlBox.Text.Trim();
+        string loraName = Path.GetFileNameWithoutExtension(_lastInspection.FilePath);
+        double weight = double.TryParse(HavenWeightBox.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double w) ? w : _lastInspection.RecommendedWeight;
+        string prompt = string.IsNullOrWhiteSpace(HavenPromptBox.Text) ? "high quality showcase render" : HavenPromptBox.Text.Trim();
+
+        StatusText.Text = $"Rendering Haven smoke test with <lora:{loraName}:{weight:0.00}>...";
+        try
+        {
+            byte[] pngBytes = await HavenBridgeClient.SmokeTestRenderAsync(url, prompt, loraName, weight);
+            using var ms = new MemoryStream(pngBytes);
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.StreamSource = ms;
+            bmp.EndInit();
+            bmp.Freeze();
+            HavenSmokeImage.Source = bmp;
+            StatusText.Text = $"Haven smoke-test render complete for {loraName} ({LoraForge.Core.Program.FormatSize(pngBytes.Length)}).";
+        }
+        catch (Exception ex)
+        {
+            HavenTelemetryBox.Text = $"Smoke-test render error:\n{ex.Message}";
+            StatusText.Text = "Haven smoke-test render failed.";
+        }
+        finally
+        {
+            HavenSmokeBtn.IsEnabled = true;
         }
     }
 }
