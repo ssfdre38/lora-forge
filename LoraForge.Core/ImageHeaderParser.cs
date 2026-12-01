@@ -11,8 +11,12 @@ public static class ImageHeaderParser
 {
     private const int InitialReadBytes = 65536;
     private const int MaxJpegScanBytes = 2 * 1024 * 1024;
+    private const int PngTailProbeBytes = 1024;
+    private const int JpegTailProbeBytes = 4096;
 
     private static ReadOnlySpan<byte> PngMagic => [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    private static ReadOnlySpan<byte> PngIendMarker => [0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82];
+    private static ReadOnlySpan<byte> JpegEoiMarker => [0xFF, 0xD9];
 
     /// <summary>Inspects the file header on disk without decoding full pixel buffers.</summary>
     public static HeaderProbeResult ParseFile(string filePath)
@@ -38,7 +42,12 @@ public static class ImageHeaderParser
 
             if (span.Length >= 8 && span[..8].SequenceEqual(PngMagic))
             {
-                return ParsePng(span);
+                var png = ParsePng(span);
+                if (png.Kind != MediaKind.Corrupt && !HasTailMarker(fs, span, bytesRead, PngTailProbeBytes, PngIendMarker))
+                {
+                    return new HeaderProbeResult(MediaFormat.Png, MediaKind.Corrupt, png.Width, png.Height, png.IsAnimated, "Truncated PNG (missing IEND chunk)");
+                }
+                return png;
             }
 
             if (span.Length >= 12 && span[..4].SequenceEqual("RIFF"u8) && span.Slice(8, 4).SequenceEqual("WEBP"u8))
@@ -74,23 +83,22 @@ public static class ImageHeaderParser
 
             if (span.Length >= 2 && span[0] == 0xFF && span[1] == 0xD8)
             {
-                var firstTry = ParseJpeg(span);
-                if (firstTry.Format == MediaFormat.Jpeg && firstTry.Width > 0 && firstTry.Height > 0)
+                HeaderProbeResult jpeg = ParseJpeg(span);
+                if ((jpeg.Format != MediaFormat.Jpeg || jpeg.Width <= 0 || jpeg.Height <= 0) && fs.Length > bytesRead)
                 {
-                    return firstTry;
-                }
-
-                // Some cameras place giant EXIF/ICC APP segments (>64 KB) before SOF0/SOF2.
-                if (fs.Length > bytesRead)
-                {
+                    // Some cameras place giant EXIF/ICC APP segments (>64 KB) before SOF0/SOF2.
                     int extendedSize = (int)Math.Min(fs.Length, MaxJpegScanBytes);
                     byte[] bigBuf = new byte[extendedSize];
                     fs.Position = 0;
                     int bigRead = ReadExactUpTo(fs, bigBuf);
-                    return ParseJpeg(bigBuf.AsSpan(0, bigRead));
+                    jpeg = ParseJpeg(bigBuf.AsSpan(0, bigRead));
                 }
 
-                return firstTry;
+                if (jpeg.Kind == MediaKind.StaticImage && !HasValidJpegTrailer(fs, span, bytesRead))
+                {
+                    return new HeaderProbeResult(MediaFormat.Jpeg, MediaKind.Corrupt, jpeg.Width, jpeg.Height, false, "Truncated JPEG (missing EOI marker 0xFFD9)");
+                }
+                return jpeg;
             }
 
             return new HeaderProbeResult(MediaFormat.Unknown, MediaKind.Unsupported, 0, 0, false, "Unrecognized header signature");
@@ -120,6 +128,44 @@ public static class ImageHeaderParser
             total += n;
         }
         return total;
+    }
+
+    private static bool HasTailMarker(
+        FileStream fs,
+        ReadOnlySpan<byte> initialSpan,
+        int initialBytesRead,
+        int tailWindowBytes,
+        ReadOnlySpan<byte> marker)
+    {
+        if (fs.Length <= initialBytesRead)
+        {
+            int start = Math.Max(0, initialBytesRead - tailWindowBytes);
+            return initialSpan[start..].IndexOf(marker) >= 0;
+        }
+
+        int readLen = (int)Math.Min(fs.Length, tailWindowBytes);
+        byte[] tailBuf = new byte[readLen];
+        fs.Seek(fs.Length - readLen, SeekOrigin.Begin);
+        int read = ReadExactUpTo(fs, tailBuf);
+        return tailBuf.AsSpan(0, read).IndexOf(marker) >= 0;
+    }
+
+    private static bool HasValidJpegTrailer(FileStream fs, ReadOnlySpan<byte> initialSpan, int initialBytesRead)
+    {
+        if (HasTailMarker(fs, initialSpan, initialBytesRead, JpegTailProbeBytes, JpegEoiMarker))
+        {
+            return true;
+        }
+
+        // Allow mobile Motion Photos / Live Photos that append an MP4 container after the JPEG EOI marker.
+        if (fs.Length > JpegTailProbeBytes &&
+            (HasTailMarker(fs, initialSpan, initialBytesRead, 65536, "moov"u8) ||
+             HasTailMarker(fs, initialSpan, initialBytesRead, 65536, "mdat"u8)))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private static HeaderProbeResult ParsePng(ReadOnlySpan<byte> data)

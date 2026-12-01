@@ -24,6 +24,7 @@ public static class TestRunner
             Test("ParseJpegExifOrientationSwapsDimensions", () => TestParseJpegExifOrientation(tempRoot));
             Test("ParseWebPStaticVsAnimated", () => TestParseWebP(tempRoot));
             Test("RejectCorruptAndAnimatedFiles", () => TestCorruptAndAnimated(tempRoot));
+            Test("RejectTruncatedPngAndJpegFiles", () => TestTruncatedPngAndJpeg(tempRoot));
             Test("DatasetScannerAuditDedupeAndOutliers", () => TestDatasetScanner(tempRoot));
             Test("AspectBucketScalesFor1024pxSdxl", TestAspectBucketScaling);
             Test("DatasetPrepKohyaAndCaptionInjection", () => TestDatasetPrep(tempRoot));
@@ -77,7 +78,7 @@ public static class TestRunner
         if (!condition) throw new Exception($"Assertion failed: {message}");
     }
 
-    private static byte[] MakeFakePng(int w, int h, byte payloadSalt = 0, bool includeActl = false)
+    private static byte[] MakeFakePng(int w, int h, byte payloadSalt = 0, bool includeActl = false, bool includeIend = true)
     {
         using var ms = new MemoryStream();
         ms.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
@@ -106,6 +107,11 @@ public static class TestRunner
         "IDAT"u8.CopyTo(idat.AsSpan(4, 4));
         idat[8] = payloadSalt;
         ms.Write(idat);
+
+        if (includeIend)
+        {
+            ms.Write([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]);
+        }
 
         return ms.ToArray();
     }
@@ -208,6 +214,28 @@ public static class TestRunner
         Assert(ImageHeaderParser.ParseFile(empty).Kind == MediaKind.Corrupt, "Empty should be corrupt");
         Assert(ImageHeaderParser.ParseFile(gif).Kind == MediaKind.AnimatedOrVideo, "GIF should be animated");
         Assert(ImageHeaderParser.ParseFile(mp4).Kind == MediaKind.AnimatedOrVideo, "MP4 should be video");
+    }
+
+    private static void TestTruncatedPngAndJpeg(string root)
+    {
+        string truncPng = Path.Combine(root, "truncated.png");
+        File.WriteAllBytes(truncPng, MakeFakePng(1024, 1024, payloadSalt: 7, includeIend: false));
+        var pRes = ImageHeaderParser.ParseFile(truncPng);
+        Assert(pRes.Format == MediaFormat.Png && pRes.Kind == MediaKind.Corrupt,
+            $"Expected truncated PNG without IEND to be Corrupt, got {pRes.Kind}");
+
+        string truncJpg = Path.Combine(root, "truncated.jpg");
+        byte[] jpgNoEoi =
+        [
+            0xFF, 0xD8,
+            0xFF, 0xE0, 0x00, 0x06, 0x4A, 0x46, 0x49, 0x46,
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0xE0, 0x02, 0x80, 0x03, 0x01, 0x11, 0x00,
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x55, 0xAA
+        ];
+        File.WriteAllBytes(truncJpg, jpgNoEoi);
+        var jRes = ImageHeaderParser.ParseFile(truncJpg);
+        Assert(jRes.Format == MediaFormat.Jpeg && jRes.Kind == MediaKind.Corrupt,
+            $"Expected truncated JPEG without EOI (0xFFD9) to be Corrupt, got {jRes.Kind}");
     }
 
     private static void TestDatasetScanner(string root)
