@@ -1,0 +1,323 @@
+using System.Globalization;
+using System.Text.Json;
+
+namespace LoraForge.Core;
+
+/// <summary>Headless CLI entrypoint for LoRA Forge dataset scanning, prep, auto-captioning, config emission, and SafeTensors inspection.</summary>
+public static class Program
+{
+    public static int Main(string[] args)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
+        {
+            PrintUsage();
+            return 0;
+        }
+
+        string cmd = args[0].ToLowerInvariant();
+        string[] rest = args.Skip(1).ToArray();
+
+        try
+        {
+            return cmd switch
+            {
+                "scan" => RunScan(rest),
+                "prep" => RunPrep(rest),
+                "caption" => RunCaptionAsync(rest).GetAwaiter().GetResult(),
+                "emit" => RunEmit(rest),
+                "inspect" => RunInspect(rest),
+                _ => UnknownCommand(cmd)
+            };
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Error: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static int RunScan(string[] args)
+    {
+        if (args.Length == 0)
+        {
+            Console.Error.WriteLine("Usage: lora-forge scan <dataset_dir> [--res 512|1024] [--min-side 384] [--max-aspect 2.2] [--no-hash] [--json]");
+            return 2;
+        }
+
+        string dir = args[0];
+        int res = GetIntArg(args, "--res", 512);
+        var opts = new DatasetScanOptions
+        {
+            TargetResolution = res,
+            MinShortSide = GetIntArg(args, "--min-side", res >= 1024 ? 640 : 384),
+            MaxAspectRatio = GetDoubleArg(args, "--max-aspect", 2.20),
+            ComputeContentHashes = !HasFlag(args, "--no-hash")
+        };
+
+        var report = DatasetScanner.Scan(dir, opts);
+        if (HasFlag(args, "--json"))
+        {
+            var summary = new
+            {
+                report.RootDirectory,
+                report.ScannedAtUtc,
+                report.TotalFiles,
+                report.StaticImageCount,
+                report.CuratedCleanCount,
+                report.AnimatedOrVideoCount,
+                report.CorruptCount,
+                report.DuplicateCount,
+                report.LowResCount,
+                report.ExtremeAspectCount,
+                report.ImagesWithCaptions,
+                report.TotalBytes,
+                report.CleanBytes,
+                report.ExtensionCounts,
+                report.BucketCounts,
+                report.SubfolderCleanCounts
+            };
+            Console.WriteLine(JsonSerializer.Serialize(summary, new JsonSerializerOptions { WriteIndented = true }));
+            return 0;
+        }
+
+        Console.WriteLine($"LoRA Forge Dataset Audit: {report.RootDirectory}");
+        Console.WriteLine($"  Total Files         : {report.TotalFiles:N0} ({FormatSize(report.TotalBytes)})");
+        Console.WriteLine($"  Static Images       : {report.StaticImageCount:N0} (Clean candidates: {report.CuratedCleanCount:N0}, {FormatSize(report.CleanBytes)})");
+        Console.WriteLine($"  Animated / Video    : {report.AnimatedOrVideoCount:N0}");
+        Console.WriteLine($"  Corrupt Headers     : {report.CorruptCount:N0}");
+        Console.WriteLine($"  Duplicate Hashes    : {report.DuplicateCount:N0}");
+        Console.WriteLine($"  Low-Res Outliers    : {report.LowResCount:N0} (<{opts.MinShortSide}px)");
+        Console.WriteLine($"  Aspect Outliers     : {report.ExtremeAspectCount:N0} (>{opts.MaxAspectRatio:0.0}x)");
+        Console.WriteLine($"  Captioned Images    : {report.ImagesWithCaptions:N0} / {report.StaticImageCount:N0}");
+
+        if (report.BucketCounts.Count > 0)
+        {
+            Console.WriteLine("  Top Aspect Buckets  : " + string.Join(", ",
+                report.BucketCounts.OrderByDescending(kv => kv.Value).Take(8).Select(kv => $"{kv.Key}:{kv.Value}")));
+        }
+
+        return 0;
+    }
+
+    private static int RunPrep(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("Usage: lora-forge prep <source_dir> <output_dir> [--trigger word] [--repeats 5] [--res 512] [--flat] [--hardlink] [--fallback \"tags\"] [--subfolder-tags] [--include-lowres] [--include-aspect] [--include-dupes] [--dry-run]");
+            return 2;
+        }
+
+        string src = args[0];
+        string dst = args[1];
+        int res = GetIntArg(args, "--res", 512);
+        var scanOpts = new DatasetScanOptions
+        {
+            TargetResolution = res,
+            MinShortSide = GetIntArg(args, "--min-side", res >= 1024 ? 640 : 384),
+            MaxAspectRatio = GetDoubleArg(args, "--max-aspect", 2.20)
+        };
+        var report = DatasetScanner.Scan(src, scanOpts);
+
+        var prepOpts = new DatasetPrepOptions
+        {
+            SourceDirectory = src,
+            OutputDirectory = dst,
+            TriggerWord = GetStringArg(args, "--trigger", "concept_style"),
+            Repeats = GetIntArg(args, "--repeats", 5),
+            UseKohyaFolderLayout = !HasFlag(args, "--flat"),
+            HardlinkWhenPossible = HasFlag(args, "--hardlink"),
+            DefaultFallbackTags = GetStringArg(args, "--fallback", ""),
+            NormalizeSubfolderTags = HasFlag(args, "--subfolder-tags"),
+            IncludeLowResolution = HasFlag(args, "--include-lowres"),
+            IncludeExtremeAspect = HasFlag(args, "--include-aspect"),
+            IncludeDuplicates = HasFlag(args, "--include-dupes"),
+            DryRun = HasFlag(args, "--dry-run")
+        };
+
+        var summary = DatasetPrepEngine.Prepare(report, prepOpts);
+        Console.WriteLine(summary.DryRun ? "[DRY RUN] LoRA Forge Dataset Prep Summary:" : "LoRA Forge Dataset Prep Complete:");
+        Console.WriteLine($"  Target Folder       : {summary.OutputTrainDirectory}");
+        Console.WriteLine($"  Exported Images     : {summary.ExportedImages:N0} ({FormatSize(summary.ExportedBytes)}) [Hardlinked: {summary.HardlinkedImages:N0}, Copied: {summary.CopiedImages:N0}]");
+        Console.WriteLine($"  Captions Preserved  : {summary.CaptionsPreserved:N0} | Synthesized: {summary.CaptionsWritten:N0}");
+        Console.WriteLine($"  Skipped Outliers    : {summary.SkippedFiles:N0}");
+        Console.WriteLine($"  Manifest JSONL      : {summary.ManifestPath}");
+        return 0;
+    }
+
+    private static async Task<int> RunCaptionAsync(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: lora-forge caption <dataset_dir> [--endpoint http://127.0.0.1:11434] [--model llava] [--trigger word] [--api-key KEY] [--concurrency 2] [--max 0] [--overwrite]");
+            return 2;
+        }
+
+        var opts = new AutoCaptionOptions
+        {
+            DatasetDirectory = args[0],
+            EndpointUrl = GetStringArg(args, "--endpoint", "http://127.0.0.1:11434"),
+            ModelName = GetStringArg(args, "--model", "llava"),
+            ApiKey = GetStringArg(args, "--api-key", ""),
+            TriggerWord = GetStringArg(args, "--trigger", ""),
+            MaxConcurrency = GetIntArg(args, "--concurrency", 2),
+            MaxImages = GetIntArg(args, "--max", 0),
+            OverwriteExisting = HasFlag(args, "--overwrite")
+        };
+
+        Console.WriteLine($"LoRA Forge Batch Auto-Captioner: {Path.GetFullPath(opts.DatasetDirectory)}");
+        Console.WriteLine($"  Endpoint / Model    : {opts.EndpointUrl} ({opts.ModelName})");
+
+        var progress = new Progress<(int Done, int Total, string File)>(p =>
+        {
+            if (p.Done == p.Total || p.Done % 10 == 0)
+            {
+                Console.WriteLine($"  Progress            : {p.Done:N0} / {p.Total:N0} ({p.File})");
+            }
+        });
+
+        var summary = await AutoCaptioner.CaptionDirectoryAsync(opts, progress).ConfigureAwait(false);
+        Console.WriteLine($"Captioning complete: {summary.CaptionedCount:N0} written, {summary.SkippedExistingCount:N0} skipped, {summary.FailedCount:N0} failed.");
+        foreach (string err in summary.Errors.Take(10))
+        {
+            Console.Error.WriteLine($"  [err] {err}");
+        }
+        return summary.FailedCount > 0 && summary.CaptionedCount == 0 ? 1 : 0;
+    }
+
+    private static int RunEmit(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: lora-forge emit <output_dir> [--name my_lora] [--trigger concept] [--arch sd15|sdxl|ponyxl|flux1] [--backend cuda|tpu] [--images 200] [--repeats 5] [--epochs 10] [--batch 4] [--grad-accum 1] [--rank 32] [--alpha 16] [--tpu-type v5litepod-1] [--gcp-project ID] [--gcp-zone ZONE] [--gcs-bucket gs://...] [--no-spot] [--no-autocap] [--no-sidecar]");
+            return 2;
+        }
+
+        string outDir = args[0];
+        BaseModelArch arch = GetStringArg(args, "--arch", "sdxl").ToLowerInvariant() switch
+        {
+            "sd15" => BaseModelArch.Sd15,
+            "pony" or "ponyxl" => BaseModelArch.PonyXl,
+            "flux" or "flux1" => BaseModelArch.Flux1,
+            _ => BaseModelArch.Sdxl
+        };
+
+        ComputeTarget backend = GetStringArg(args, "--backend", "cuda").Equals("tpu", StringComparison.OrdinalIgnoreCase)
+            ? ComputeTarget.CloudTpuXla
+            : ComputeTarget.CudaSdScripts;
+
+        var defaults = TrainingConfigEmitter.CreateDefaultProfile(
+            arch,
+            backend,
+            GetStringArg(args, "--name", "lora_model_v1"),
+            GetStringArg(args, "--trigger", "concept_style"));
+
+        var profile = defaults with
+        {
+            BaseModelId = GetStringArg(args, "--base-model", defaults.BaseModelId),
+            ImageCount = GetIntArg(args, "--images", 200),
+            Epochs = GetIntArg(args, "--epochs", 10),
+            Repeats = GetIntArg(args, "--repeats", 5),
+            BatchSize = GetIntArg(args, "--batch", defaults.BatchSize),
+            GradientAccumulation = GetIntArg(args, "--grad-accum", defaults.GradientAccumulation),
+            NetworkDim = GetIntArg(args, "--rank", defaults.NetworkDim),
+            NetworkAlpha = GetIntArg(args, "--alpha", defaults.NetworkAlpha),
+            Resolution = GetIntArg(args, "--res", defaults.Resolution),
+            UnetLearningRate = GetDoubleArg(args, "--lr", defaults.UnetLearningRate),
+            TextEncoderLearningRate = GetDoubleArg(args, "--te-lr", defaults.TextEncoderLearningRate),
+            GcpProjectId = GetStringArg(args, "--gcp-project", defaults.GcpProjectId),
+            GcpZone = GetStringArg(args, "--gcp-zone", defaults.GcpZone),
+            GcsBucketUri = GetStringArg(args, "--gcs-bucket", defaults.GcsBucketUri),
+            TpuAcceleratorType = GetStringArg(args, "--tpu-type", defaults.TpuAcceleratorType),
+            UseSpotTpu = !HasFlag(args, "--no-spot"),
+            EmitCloudAutoCaptioner = !HasFlag(args, "--no-autocap"),
+            EmitHavenSidecar = !HasFlag(args, "--no-sidecar")
+        };
+
+        TrainingPlan plan = TrainingConfigEmitter.BuildPlan(profile);
+        TrainingConfigEmitter.WritePlanToDirectory(plan, outDir);
+
+        Console.WriteLine($"Emitted {plan.EmittedFiles.Count} files to {Path.GetFullPath(outDir)}:");
+        Console.WriteLine($"  Schedule: {plan.TotalSteps:N0} total steps ({plan.StepsPerEpoch:N0}/epoch, eff. batch {plan.EffectiveBatchSize}) | Est. ~{plan.EstimatedVramGb:0.0} GB VRAM");
+        foreach (string f in plan.EmittedFiles.Keys) Console.WriteLine($"  - {f}");
+        return 0;
+    }
+
+    private static int RunInspect(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: lora-forge inspect <model.safetensors> [--write-sidecar] [--trigger word] [--base-model label]");
+            return 2;
+        }
+
+        SafeTensorsInspection info = SafeTensorsInspector.Inspect(args[0]);
+        Console.WriteLine($"SafeTensors Inspection: {Path.GetFileName(info.FilePath)}");
+        Console.WriteLine($"  Size / Tensors      : {FormatSize(info.FileSizeBytes)} | {info.TensorCount:N0} tensors ({FormatSize(info.TotalTensorBytes)})");
+        Console.WriteLine($"  Detected Arch       : {info.DetectedArchitecture ?? "Unknown"}");
+        Console.WriteLine($"  Rank / Alpha / Wt   : dim={info.InferredRank?.ToString() ?? "?"} | alpha={info.NetworkAlpha?.ToString("0.##", CultureInfo.InvariantCulture) ?? "?"} | rec_weight={info.RecommendedWeight:0.00}");
+        Console.WriteLine($"  Output Name         : {info.OutputName ?? "N/A"}");
+        Console.WriteLine($"  Base Model          : {info.BaseModelName ?? info.BaseModelVersion ?? "N/A"}");
+        Console.WriteLine($"  Steps / Optimizer   : {info.Steps ?? "N/A"} | {info.Optimizer ?? "N/A"}");
+        Console.WriteLine($"  Triggers            : {(info.Triggers.Count > 0 ? string.Join(", ", info.Triggers) : "None")}");
+        if (info.TopTags.Count > 0)
+        {
+            Console.WriteLine($"  Top Tags            : {string.Join(", ", info.TopTags.Take(6))}");
+        }
+        Console.WriteLine($"  Sibling Sidecar     : {info.SidecarPath ?? "None"}");
+
+        if (HasFlag(args, "--write-sidecar"))
+        {
+            string written = SafeTensorsInspector.WriteHavenSidecar(
+                info,
+                GetStringArg(args, "--trigger", ""),
+                GetStringArg(args, "--base-model", ""));
+            Console.WriteLine($"  Wrote Haven Sidecar : {written}");
+        }
+        return 0;
+    }
+
+    private static int UnknownCommand(string cmd)
+    {
+        Console.Error.WriteLine($"Unknown command '{cmd}'. Run --help for usage.");
+        return 2;
+    }
+
+    private static void PrintUsage()
+    {
+        Console.WriteLine("""
+            LoRA Forge — Zero-Bloat Diffusion Dataset Prep, Auto-Caption & Cloud Training CLI (.NET 10)
+            Commands:
+              scan    <dir> [--res 512|1024] [--min-side 384] [--max-aspect 2.2] [--no-hash] [--json]
+              prep    <src> <dst> [--trigger word] [--repeats 5] [--res 512] [--flat] [--hardlink] [--dry-run]
+              caption <dir> [--endpoint http://127.0.0.1:11434] [--model llava] [--trigger word] [--concurrency 2] [--overwrite]
+              emit    <out_dir> [--name lora_v1] [--trigger word] [--arch sd15|sdxl|ponyxl|flux1] [--backend cuda|tpu] [--images 200]
+              inspect <adapter.safetensors> [--write-sidecar] [--trigger word]
+            """);
+    }
+
+    private static bool HasFlag(string[] args, string flag) =>
+        args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
+
+    private static string GetStringArg(string[] args, string key, string fallback)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i].Equals(key, StringComparison.OrdinalIgnoreCase)) return args[i + 1];
+        }
+        return fallback;
+    }
+
+    private static int GetIntArg(string[] args, string key, int fallback) =>
+        int.TryParse(GetStringArg(args, key, ""), out int v) ? v : fallback;
+
+    private static double GetDoubleArg(string[] args, string key, double fallback) =>
+        double.TryParse(GetStringArg(args, key, ""), CultureInfo.InvariantCulture, out double v) ? v : fallback;
+
+    public static string FormatSize(long bytes)
+    {
+        if (bytes >= 1024L * 1024 * 1024) return $"{bytes / (1024.0 * 1024 * 1024):0.00} GB";
+        if (bytes >= 1024L * 1024) return $"{bytes / (1024.0 * 1024):0.00} MB";
+        if (bytes >= 1024L) return $"{bytes / 1024.0:0.0} KB";
+        return $"{bytes} B";
+    }
+}
