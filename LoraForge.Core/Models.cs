@@ -336,8 +336,12 @@ public sealed record AutoCaptionOptions
     public string Prompt { get; init; } = "Describe this image concisely as comma-separated visual tags for diffusion LoRA training. Focus on subject, clothing, pose, lighting, camera angle, and art style. Output only tags without preamble.";
     public bool OverwriteExisting { get; init; } = false;
     public int MaxConcurrency { get; init; } = 1;
-    public int TimeoutSeconds { get; init; } = 90;
+    public int TimeoutSeconds { get; init; } = 120;
     public int MaxImages { get; init; } = 0;
+    /// <summary>Maximum image longest edge (px) sent to the vision encoder so llama.cpp/mtmd never OOMs on 4K images.</summary>
+    public int MaxVisionEdge { get; init; } = 512;
+    /// <summary>Context window size passed to Ollama (avoids allocating huge default 256K KV caches).</summary>
+    public int OllamaNumCtx { get; init; } = 2048;
 }
 
 /// <summary>Summary produced after running batch auto-captioning.</summary>

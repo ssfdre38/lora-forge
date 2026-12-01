@@ -37,6 +37,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        AutoCaptioner.DefaultImagePreprocessor = WicPerceptualHasher.PrepareVisionJpeg;
         _isLoaded = true;
         RefreshEmitPreview();
         Loaded += (_, _) => _ = AutoDetectCaptionModelsAsync(silent: true);
@@ -501,15 +502,24 @@ public partial class MainWindow : Window
             OverwriteExisting = CapOverwriteCheck.IsChecked == true
         };
 
-        PrepLogBox.Text = $"[AUTO-CAPTION STARTED]\nDirectory : {targetDir}\nEndpoint  : {opts.EndpointUrl} ({opts.ModelName})\n";
+        PrepLogBox.Text = $"[AUTO-CAPTION STARTED]\nDirectory : {targetDir}\nEndpoint  : {opts.EndpointUrl} ({opts.ModelName}) | Vision MaxEdge={opts.MaxVisionEdge}px, num_ctx={opts.OllamaNumCtx}\nScanning images...\n";
+        int loggedLive = 0;
         var progress = new Progress<(int Done, int Total, string File)>(p =>
         {
             StatusText.Text = $"Auto-captioning {p.Done:N0} / {p.Total:N0}: {p.File}";
+            if (!p.File.StartsWith("[skip]", StringComparison.Ordinal) && loggedLive < 50)
+            {
+                loggedLive++;
+                PrepLogBox.AppendText($"  [{p.Done}/{p.Total}] {p.File}\n");
+                PrepLogBox.ScrollToEnd();
+            }
         });
 
         try
         {
-            var summary = await AutoCaptioner.CaptionDirectoryAsync(opts, progress, ct);
+            var summary = await Task.Run(
+                () => AutoCaptioner.CaptionDirectoryAsync(opts, progress, ct, imagePreprocessor: WicPerceptualHasher.PrepareVisionJpeg),
+                ct);
             var sb = new StringBuilder(PrepLogBox.Text);
             if (!string.IsNullOrWhiteSpace(summary.ResolvedModelName))
             {

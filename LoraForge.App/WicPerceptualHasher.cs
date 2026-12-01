@@ -47,4 +47,47 @@ public static class WicPerceptualHasher
             return PerceptualHasher.TryComputeDHash64(filePath);
         }
     }
+
+    /// <summary>
+    /// Decodes any WIC-supported image (JPEG, PNG, WebP, BMP), scales its longest edge to at most
+    /// <paramref name="maxEdge"/> pixels, and encodes a compact RGB JPEG safe for llama.cpp / Ollama mtmd.
+    /// </summary>
+    public static (byte[] Bytes, MediaFormat Format)? PrepareVisionJpeg(string filePath, int maxEdge = 512)
+    {
+        try
+        {
+            int cap = Math.Clamp(maxEdge, 128, 2048);
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var decoder = BitmapDecoder.Create(fs, BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad);
+            if (decoder.Frames.Count == 0) return null;
+
+            BitmapSource frame = decoder.Frames[0];
+            int w = frame.PixelWidth;
+            int h = frame.PixelHeight;
+            if (w <= 0 || h <= 0) return null;
+
+            BitmapSource source = frame;
+            int longest = Math.Max(w, h);
+            if (longest > cap)
+            {
+                double scale = (double)cap / longest;
+                source = new TransformedBitmap(frame, new ScaleTransform(scale, scale));
+            }
+
+            if (source.Format != PixelFormats.Bgr24)
+            {
+                source = new FormatConvertedBitmap(source, PixelFormats.Bgr24, null, 0);
+            }
+
+            var encoder = new JpegBitmapEncoder { QualityLevel = 85 };
+            encoder.Frames.Add(BitmapFrame.Create(source));
+            using var ms = new MemoryStream();
+            encoder.Save(ms);
+            return (ms.ToArray(), MediaFormat.Jpeg);
+        }
+        catch
+        {
+            return null;
+        }
+    }
 }

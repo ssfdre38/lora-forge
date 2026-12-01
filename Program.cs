@@ -12,6 +12,9 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+#if LORAFORGE_WINDOWS_UI
+        LoraForge.Core.AutoCaptioner.DefaultImagePreprocessor = LoraForge.App.WicPerceptualHasher.PrepareVisionJpeg;
+#endif
         if (args.Length == 0)
         {
 #if LORAFORGE_WINDOWS_UI
@@ -48,6 +51,15 @@ internal static class Program
         var app = new System.Windows.Application
         {
             ShutdownMode = System.Windows.ShutdownMode.OnMainWindowClose
+        };
+        app.DispatcherUnhandledException += (_, exArgs) =>
+        {
+            System.Windows.MessageBox.Show(
+                exArgs.Exception.Message,
+                "LoRA Forge Error",
+                System.Windows.MessageBoxButton.OK,
+                System.Windows.MessageBoxImage.Error);
+            exArgs.Handled = true;
         };
         var window = new LoraForge.App.MainWindow();
         app.Run(window);

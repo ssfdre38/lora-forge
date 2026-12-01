@@ -458,9 +458,10 @@ public static class TestRunner
 
     private static async Task TestAutoCaptionerDiscoveryAndFailFastAsync(string root)
     {
-        // 1. Verify Ollama vision payload disables thinking mode (`think: false`).
-        var (_, ollamaBody) = AutoCaptioner.BuildVisionRequest("http://127.0.0.1:11434", "gemma4:e2b", "tags", [1, 2, 3], MediaFormat.Png);
+        // 1. Verify Ollama vision payload disables thinking mode (`think: false`) and caps `num_ctx`.
+        var (_, ollamaBody) = AutoCaptioner.BuildVisionRequest("http://127.0.0.1:11434", "gemma4:e2b", "tags", [1, 2, 3], MediaFormat.Png, ollamaNumCtx: 2048);
         Assert(ollamaBody.Contains("\"think\":false"), $"Expected think:false in Ollama payload: {ollamaBody}");
+        Assert(ollamaBody.Contains("\"num_ctx\":2048"), $"Expected num_ctx:2048 in Ollama payload: {ollamaBody}");
 
         // 2. Verify Ollama /api/tags model discovery prioritizes vision/multimodal models.
         var tagsHandler = new MockVisionHandler(req =>
@@ -520,6 +521,24 @@ public static class TestRunner
 
         Assert(autoRes.ResolvedModelName == "gemma4-nano:e2b-multimodal", $"Unexpected ResolvedModelName: {autoRes.ResolvedModelName}");
         Assert(autoRes.CaptionedCount == 1, $"Expected 1 captioned image, got {autoRes.CaptionedCount}");
+
+        // 5. Verify HTTP 500 llama.cpp OOM fails fast immediately instead of repeatedly crashing llama-server.
+        int oomCalls = 0;
+        var oomHandler = new StatusCodeMockHandler(
+            HttpStatusCode.InternalServerError,
+            "{\"error\":\"runtime OOM detected; failed to allocate buffer\"}",
+            () => Interlocked.Increment(ref oomCalls));
+        var oomSummary = await AutoCaptioner.CaptionDirectoryAsync(new AutoCaptionOptions
+        {
+            DatasetDirectory = ds,
+            EndpointUrl = "http://127.0.0.1:11434",
+            ModelName = "qwen3.5:2b",
+            MaxConcurrency = 1
+        }, httpHandler: oomHandler);
+
+        Assert(!string.IsNullOrWhiteSpace(oomSummary.AbortedReason) && oomSummary.AbortedReason.Contains("out of memory"),
+            $"Expected OOM abort reason, got: {oomSummary.AbortedReason}");
+        Assert(oomCalls == 1, $"Expected fail-fast after 1 OOM call, got {oomCalls}");
     }
 
     private static void TestSafeTensorsPeftWarning(string root)

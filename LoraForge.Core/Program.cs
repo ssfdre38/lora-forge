@@ -186,6 +186,8 @@ public static class Program
             TriggerWord = GetStringArg(args, "--trigger", ""),
             MaxConcurrency = GetIntArg(args, "--concurrency", 1),
             MaxImages = GetIntArg(args, "--max", 0),
+            MaxVisionEdge = GetIntArg(args, "--max-edge", 512),
+            OllamaNumCtx = GetIntArg(args, "--num-ctx", 2048),
             OverwriteExisting = HasFlag(args, "--overwrite")
         };
 

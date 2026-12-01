@@ -28,6 +28,12 @@ public static class AutoCaptioner
 
     private sealed class FatalEndpointException(string message) : Exception(message);
 
+    /// <summary>
+    /// Optional platform-specific image downscaler (e.g., Windows WIC in LoraForge.App) invoked before
+    /// sending images to a vision endpoint so 4K/WebP/BMP files are converted into compact RGB JPEGs.
+    /// </summary>
+    public static Func<string, int, (byte[] Bytes, MediaFormat Format)?>? DefaultImagePreprocessor { get; set; }
+
     /// <summary>Queries Ollama (/api/tags + optional /api/show capability probe) or OpenAI-compatible (/v1/models) to list installed models, prioritizing fast vision-capable models.</summary>
     public static async Task<IReadOnlyList<string>> ListModelsAsync(
         string endpointUrl,
@@ -178,12 +184,13 @@ public static class AutoCaptioner
     /// <summary>Heuristic check for whether a model tag is likely vision/multimodal capable.</summary>
     public static bool IsLikelyVisionModel(string modelName) => GetVisionRank(modelName) > 0;
 
-    /// <summary>Runs resumable concurrent auto-captioning over static images with fail-fast detection on fatal endpoint/model errors.</summary>
+    /// <summary>Runs resumable bounded-concurrency auto-captioning off the caller thread with fail-fast detection on fatal endpoint/OOM errors.</summary>
     public static async Task<AutoCaptionSummary> CaptionDirectoryAsync(
         AutoCaptionOptions options,
         IProgress<(int Done, int Total, string CurrentFile)>? progress = null,
         CancellationToken ct = default,
-        HttpMessageHandler? httpHandler = null)
+        HttpMessageHandler? httpHandler = null,
+        Func<string, int, (byte[] Bytes, MediaFormat Format)?>? imagePreprocessor = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(options.DatasetDirectory) || !Directory.Exists(options.DatasetDirectory))
@@ -203,21 +210,22 @@ public static class AutoCaptioner
             resolvedModel = detected[0];
         }
         AutoCaptionOptions effectiveOptions = options with { ModelName = resolvedModel };
+        var preprocessor = imagePreprocessor ?? DefaultImagePreprocessor;
 
-        // Fast header-only scan (no SHA-256 hashing needed for captioning).
-        var report = DatasetScanner.Scan(
+        // Always scan on a thread-pool thread so callers (like WPF UI) never freeze on 10k+ file folders.
+        var report = await Task.Run(() => DatasetScanner.Scan(
             effectiveOptions.DatasetDirectory,
             new DatasetScanOptions { ComputeContentHashes = false },
-            ct: ct);
+            ct: ct), ct).ConfigureAwait(false);
 
         var targets = report.Entries
             .Where(e => e.Kind == MediaKind.StaticImage)
             .OrderBy(e => e.RelativePath, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        if (options.MaxImages > 0 && targets.Count > options.MaxImages)
+        if (effectiveOptions.MaxImages > 0 && targets.Count > effectiveOptions.MaxImages)
         {
-            targets = targets.Take(options.MaxImages).ToList();
+            targets = targets.Take(effectiveOptions.MaxImages).ToList();
         }
 
         int total = targets.Count;
@@ -232,90 +240,94 @@ public static class AutoCaptioner
         using var http = httpHandler is null
             ? new HttpClient()
             : new HttpClient(httpHandler, disposeHandler: false);
-        http.Timeout = TimeSpan.FromSeconds(Math.Clamp(options.TimeoutSeconds, 10, 600));
+        http.Timeout = TimeSpan.FromSeconds(Math.Clamp(effectiveOptions.TimeoutSeconds, 10, 600));
 
-        if (!string.IsNullOrWhiteSpace(options.ApiKey))
+        if (!string.IsNullOrWhiteSpace(effectiveOptions.ApiKey))
         {
-            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", options.ApiKey.Trim());
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", effectiveOptions.ApiKey.Trim());
         }
 
         using var abortCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var linkedCt = abortCts.Token;
 
-        using var sem = new SemaphoreSlim(Math.Clamp(options.MaxConcurrency, 1, 16));
-        var tasks = targets.Select(async entry =>
+        // Use bounded Parallel.ForEachAsync so we NEVER materialize 10,000+ Tasks up front.
+        try
         {
-            try
-            {
-                await sem.WaitAsync(linkedCt).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-
-            try
-            {
-                linkedCt.ThrowIfCancellationRequested();
-                string sidecarPath = Path.ChangeExtension(entry.FullPath, ".txt");
-                if (!options.OverwriteExisting && File.Exists(sidecarPath))
+            await Parallel.ForEachAsync(
+                targets,
+                new ParallelOptions
                 {
-                    string existing = await File.ReadAllTextAsync(sidecarPath, linkedCt).ConfigureAwait(false);
-                    if (!string.IsNullOrWhiteSpace(existing))
+                    MaxDegreeOfParallelism = Math.Clamp(effectiveOptions.MaxConcurrency, 1, 16),
+                    CancellationToken = linkedCt
+                },
+                async (entry, token) =>
+                {
+                    try
                     {
-                        Interlocked.Increment(ref skipped);
-                        int curSkip = Interlocked.Increment(ref done);
-                        progress?.Report((curSkip, total, entry.RelativePath));
-                        return;
+                        token.ThrowIfCancellationRequested();
+                        string sidecarPath = Path.ChangeExtension(entry.FullPath, ".txt");
+                        if (!effectiveOptions.OverwriteExisting && File.Exists(sidecarPath))
+                        {
+                            string existing = await File.ReadAllTextAsync(sidecarPath, token).ConfigureAwait(false);
+                            if (!string.IsNullOrWhiteSpace(existing))
+                            {
+                                Interlocked.Increment(ref skipped);
+                                int curSkip = Interlocked.Increment(ref done);
+                                progress?.Report((curSkip, total, $"[skip] {entry.RelativePath}"));
+                                return;
+                            }
+                        }
+
+                        string rawCaption = await RequestCaptionAsync(http, entry, effectiveOptions, preprocessor, token).ConfigureAwait(false);
+                        string cleanCaption = NormalizeCaption(rawCaption, effectiveOptions.TriggerWord);
+                        if (string.IsNullOrWhiteSpace(cleanCaption))
+                        {
+                            throw new InvalidOperationException("Vision model returned an empty caption.");
+                        }
+
+                        await File.WriteAllTextAsync(sidecarPath, cleanCaption, Utf8NoBom, token).ConfigureAwait(false);
+                        Interlocked.Increment(ref captioned);
+                        Interlocked.Exchange(ref consecutiveInitialFailures, 0);
+                        int curOk = Interlocked.Increment(ref done);
+                        progress?.Report((curOk, total, $"{entry.RelativePath} -> {Truncate(cleanCaption, 80)}"));
                     }
-                }
+                    catch (FatalEndpointException fex)
+                    {
+                        Interlocked.Increment(ref failed);
+                        errors.Add($"{entry.RelativePath}: {fex.Message}");
+                        Interlocked.CompareExchange(ref abortedReason, fex.Message, null);
+                        int curFail = Interlocked.Increment(ref done);
+                        progress?.Report((curFail, total, $"[FATAL] {entry.RelativePath}"));
+                        abortCts.Cancel();
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested && abortedReason is not null)
+                    {
+                        // Stopped early due to fatal endpoint/model/OOM failure on another worker.
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.Increment(ref failed);
+                        errors.Add($"{entry.RelativePath}: {ex.Message}");
+                        int curErr = Interlocked.Increment(ref done);
+                        progress?.Report((curErr, total, $"[ERR] {entry.RelativePath}"));
+                        if (Volatile.Read(ref captioned) == 0 && Interlocked.Increment(ref consecutiveInitialFailures) >= 5)
+                        {
+                            string reason = $"Aborted early after 5 consecutive initial failures (last error: {ex.Message})";
+                            Interlocked.CompareExchange(ref abortedReason, reason, null);
+                            abortCts.Cancel();
+                        }
+                    }
+                }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && abortedReason is not null)
+        {
+            // Cleanly return summary with AbortedReason instead of throwing.
+        }
 
-                string rawCaption = await RequestCaptionAsync(http, entry, effectiveOptions, linkedCt).ConfigureAwait(false);
-                string cleanCaption = NormalizeCaption(rawCaption, effectiveOptions.TriggerWord);
-                if (string.IsNullOrWhiteSpace(cleanCaption))
-                {
-                    throw new InvalidOperationException("Vision model returned an empty caption.");
-                }
-
-                await File.WriteAllTextAsync(sidecarPath, cleanCaption, Utf8NoBom, linkedCt).ConfigureAwait(false);
-                Interlocked.Increment(ref captioned);
-                Interlocked.Exchange(ref consecutiveInitialFailures, 0);
-            }
-            catch (FatalEndpointException fex)
-            {
-                Interlocked.Increment(ref failed);
-                errors.Add($"{entry.RelativePath}: {fex.Message}");
-                Interlocked.CompareExchange(ref abortedReason, fex.Message, null);
-                abortCts.Cancel();
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested && abortedReason is not null)
-            {
-                // Stopped early due to fatal endpoint/model failure on another worker.
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                Interlocked.Increment(ref failed);
-                errors.Add($"{entry.RelativePath}: {ex.Message}");
-                if (Volatile.Read(ref captioned) == 0 && Interlocked.Increment(ref consecutiveInitialFailures) >= 5)
-                {
-                    string reason = $"Aborted early after 5 consecutive initial failures (last error: {ex.Message})";
-                    Interlocked.CompareExchange(ref abortedReason, reason, null);
-                    abortCts.Cancel();
-                }
-            }
-            finally
-            {
-                int cur = Interlocked.Increment(ref done);
-                progress?.Report((cur, total, entry.RelativePath));
-                sem.Release();
-            }
-        });
-
-        await Task.WhenAll(tasks).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
 
         return new AutoCaptionSummary
@@ -345,7 +357,8 @@ public static class AutoCaptioner
         string modelName,
         string prompt,
         byte[] imageBytes,
-        MediaFormat format)
+        MediaFormat format,
+        int ollamaNumCtx = 2048)
     {
         string baseUrl = endpointUrl.Trim().TrimEnd('/');
         string b64 = Convert.ToBase64String(imageBytes);
@@ -390,7 +403,8 @@ public static class AutoCaptioner
                 ? baseUrl
                 : $"{baseUrl}/api/generate";
 
-            // Set think=false so reasoning-capable VLMs (Gemma 4, Qwen 3.5) emit tags directly into `response`.
+            // Set think=false and bounded num_ctx (2048 vs 262144 default) so llama.cpp/mtmd never OOMs on CPU.
+            int safeCtx = Math.Clamp(ollamaNumCtx, 512, 16384);
             var payload = new
             {
                 model = modelName,
@@ -398,7 +412,7 @@ public static class AutoCaptioner
                 images = new[] { b64 },
                 stream = false,
                 think = false,
-                options = new { temperature = 0.2, num_predict = 220 }
+                options = new { temperature = 0.2, num_predict = 220, num_ctx = safeCtx }
             };
             return (uri, JsonSerializer.Serialize(payload));
         }
@@ -638,10 +652,31 @@ public static class AutoCaptioner
         HttpClient http,
         MediaEntry entry,
         AutoCaptionOptions options,
+        Func<string, int, (byte[] Bytes, MediaFormat Format)?>? imagePreprocessor,
         CancellationToken ct)
     {
-        byte[] bytes = await File.ReadAllBytesAsync(entry.FullPath, ct).ConfigureAwait(false);
-        var (uri, body) = BuildVisionRequest(options.EndpointUrl, options.ModelName, options.Prompt, bytes, entry.Format);
+        byte[] bytes;
+        MediaFormat sendFormat;
+
+        var pre = imagePreprocessor?.Invoke(entry.FullPath, options.MaxVisionEdge);
+        if (pre is not null && pre.Value.Bytes.Length > 0)
+        {
+            bytes = pre.Value.Bytes;
+            sendFormat = pre.Value.Format;
+        }
+        else
+        {
+            bytes = await File.ReadAllBytesAsync(entry.FullPath, ct).ConfigureAwait(false);
+            sendFormat = entry.Format;
+        }
+
+        var (uri, body) = BuildVisionRequest(
+            options.EndpointUrl,
+            options.ModelName,
+            options.Prompt,
+            bytes,
+            sendFormat,
+            options.OllamaNumCtx);
 
         using var req = new HttpRequestMessage(HttpMethod.Post, uri)
         {
@@ -674,6 +709,14 @@ public static class AutoCaptioner
                      responseText.Contains("missing image", StringComparison.OrdinalIgnoreCase)))
                 {
                     throw new FatalEndpointException($"{detail} — selected model does not support vision inputs.");
+                }
+                if ((int)resp.StatusCode >= 500 &&
+                    (responseText.Contains("runtime OOM", StringComparison.OrdinalIgnoreCase) ||
+                     responseText.Contains("failed to allocate", StringComparison.OrdinalIgnoreCase) ||
+                     responseText.Contains("failed to process mtmd", StringComparison.OrdinalIgnoreCase) ||
+                     responseText.Contains("llama-server terminated", StringComparison.OrdinalIgnoreCase)))
+                {
+                    throw new FatalEndpointException($"{detail} — vision backend ran out of memory (try a smaller model or lower MaxVisionEdge).");
                 }
                 throw new HttpRequestException(detail);
             }
