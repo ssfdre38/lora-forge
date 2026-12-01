@@ -16,22 +16,25 @@ LoRA Forge eliminates fragile local Python web UIs and manual folder-prep hacks 
 
 ## Quick Start
 
+Everything runs directly from the repository root with `dotnet run`:
+
 ```bash
-dotnet build -c Release
-dotnet run --project LoraForge.Tests
-
-# Headless CLI usage
-dotnet run --project LoraForge.Core -- scan /path/to/dataset --res 1024 --min-side 640 --near-dupes
-dotnet run --project LoraForge.Core -- prep /path/to/raw /path/to/staged --trigger my_style --repeats 5 --hardlink
-dotnet run --project LoraForge.Core -- caption /path/to/staged --endpoint http://127.0.0.1:11434 --model llava --trigger my_style
-dotnet run --project LoraForge.Core -- tags /path/to/staged --strip-noise --prepend my_style --spaces
-dotnet run --project LoraForge.Core -- emit /path/to/job --arch sdxl --backend tpu --tpu-type v6e-4 --name my_lora
-dotnet run --project LoraForge.Core -- inspect /path/to/adapter.safetensors --write-sidecar
-dotnet run --project LoraForge.Core -- convert /path/to/peft_lora.safetensors /path/to/haven_lora.safetensors --alpha 16 --trigger my_style
-dotnet run --project LoraForge.Core -- haven-check --url http://127.0.0.1:1234
-
 # Launch WPF Workbench (Windows)
-dotnet run --project LoraForge.App
+dotnet run
+
+# Run full unit test suite
+dotnet run -- test
+
+# Headless CLI commands
+dotnet run -- --help
+dotnet run -- scan /path/to/dataset --res 1024 --min-side 640 --near-dupes
+dotnet run -- prep /path/to/raw /path/to/staged --trigger my_style --repeats 5 --hardlink
+dotnet run -- caption /path/to/staged --endpoint http://127.0.0.1:11434 --model llava --trigger my_style
+dotnet run -- tags /path/to/staged --strip-noise --prepend my_style --spaces
+dotnet run -- emit /path/to/job --arch sdxl --backend tpu --tpu-type v6e-4 --name my_lora
+dotnet run -- inspect /path/to/adapter.safetensors --write-sidecar
+dotnet run -- convert /path/to/peft_lora.safetensors /path/to/haven_lora.safetensors --alpha 16 --trigger my_style
+dotnet run -- haven-check --url http://127.0.0.1:1234
 ```
 
 ## License

@@ -6,7 +6,7 @@ using LoraForge.Core;
 
 namespace LoraForge.Tests;
 
-internal static class TestRunner
+public static class TestRunner
 {
     private static int _passed;
     private static int _failed;
