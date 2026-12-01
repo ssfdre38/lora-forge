@@ -29,7 +29,8 @@ dotnet run -- test
 dotnet run -- --help
 dotnet run -- scan /path/to/dataset --res 1024 --min-side 640 --near-dupes
 dotnet run -- prep /path/to/raw /path/to/staged --trigger my_style --repeats 5 --hardlink
-dotnet run -- caption /path/to/staged --endpoint http://127.0.0.1:11434 --model llava --trigger my_style
+dotnet run -- caption /path/to/staged --trigger my_style                          # auto-detects fastest local vision model
+dotnet run -- caption --list-models --endpoint http://127.0.0.1:11434           # inspect detected vision models
 dotnet run -- tags /path/to/staged --strip-noise --prepend my_style --spaces
 dotnet run -- emit /path/to/job --arch sdxl --backend tpu --tpu-type v6e-4 --name my_lora
 dotnet run -- inspect /path/to/adapter.safetensors --write-sidecar

@@ -173,7 +173,7 @@ public static class Program
 
         if (args.Length < 1)
         {
-            Console.Error.WriteLine("Usage: lora-forge caption <dataset_dir> [--endpoint http://127.0.0.1:11434] [--model gemma4-nano:e2b-multimodal] [--trigger word] [--api-key KEY] [--concurrency 1] [--max 0] [--overwrite] [--list-models]");
+            Console.Error.WriteLine("Usage: lora-forge caption <dataset_dir> [--endpoint http://127.0.0.1:11434] [--model auto|<name>] [--trigger word] [--api-key KEY] [--concurrency 1] [--max 0] [--overwrite] [--list-models]");
             return 2;
         }
 
@@ -181,7 +181,7 @@ public static class Program
         {
             DatasetDirectory = args[0],
             EndpointUrl = GetStringArg(args, "--endpoint", "http://127.0.0.1:11434"),
-            ModelName = GetStringArg(args, "--model", "llava"),
+            ModelName = GetStringArg(args, "--model", "auto"),
             ApiKey = GetStringArg(args, "--api-key", ""),
             TriggerWord = GetStringArg(args, "--trigger", ""),
             MaxConcurrency = GetIntArg(args, "--concurrency", 1),
@@ -201,6 +201,10 @@ public static class Program
         });
 
         var summary = await AutoCaptioner.CaptionDirectoryAsync(opts, progress).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(summary.ResolvedModelName))
+        {
+            Console.WriteLine($"  Resolved Model      : {summary.ResolvedModelName}");
+        }
         if (!string.IsNullOrWhiteSpace(summary.AbortedReason))
         {
             Console.Error.WriteLine($"  [STOPPED EARLY] {summary.AbortedReason}");

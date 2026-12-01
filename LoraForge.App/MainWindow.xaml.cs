@@ -39,6 +39,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         _isLoaded = true;
         RefreshEmitPreview();
+        Loaded += (_, _) => _ = AutoDetectCaptionModelsAsync(silent: true);
     }
 
     private void Window_StateChanged(object? sender, EventArgs e)
@@ -510,6 +511,10 @@ public partial class MainWindow : Window
         {
             var summary = await AutoCaptioner.CaptionDirectoryAsync(opts, progress, ct);
             var sb = new StringBuilder(PrepLogBox.Text);
+            if (!string.IsNullOrWhiteSpace(summary.ResolvedModelName))
+            {
+                sb.AppendLine($"Resolved Model: {summary.ResolvedModelName}");
+            }
             if (!string.IsNullOrWhiteSpace(summary.AbortedReason))
             {
                 sb.AppendLine($"[STOPPED EARLY] {summary.AbortedReason}");
@@ -546,9 +551,18 @@ public partial class MainWindow : Window
 
     private async void DetectCapModels_Click(object sender, RoutedEventArgs e)
     {
+        await AutoDetectCaptionModelsAsync(silent: false);
+    }
+
+    private async Task AutoDetectCaptionModelsAsync(bool silent)
+    {
         DetectCapModelsBtn.IsEnabled = false;
         string endpoint = CapEndpointBox.Text.Trim();
-        StatusText.Text = $"Querying available models on {endpoint}...";
+        if (!silent)
+        {
+            StatusText.Text = $"Querying available vision models on {endpoint}...";
+        }
+
         try
         {
             var models = await AutoCaptioner.ListModelsAsync(endpoint, CapApiKeyBox.Text.Trim());
@@ -556,8 +570,11 @@ public partial class MainWindow : Window
             if (models.Count > 0)
             {
                 string current = CapModelBox.Text.Trim();
-                bool currentExists = models.Contains(current, StringComparer.OrdinalIgnoreCase);
-                if (!currentExists)
+                bool needsAutoPick = string.IsNullOrWhiteSpace(current)
+                    || current.Equals("auto", StringComparison.OrdinalIgnoreCase)
+                    || !models.Contains(current, StringComparer.OrdinalIgnoreCase);
+
+                if (needsAutoPick)
                 {
                     CapDetectedModelsBox.SelectedIndex = 0;
                     CapModelBox.Text = models[0];
@@ -566,12 +583,20 @@ public partial class MainWindow : Window
                 {
                     CapDetectedModelsBox.SelectedItem = models.First(m => m.Equals(current, StringComparison.OrdinalIgnoreCase));
                 }
-                int visionCount = models.Count(AutoCaptioner.IsLikelyVisionModel);
-                PrepLogBox.Text = $"[DETECTED {models.Count} MODELS ON {endpoint}] ({visionCount} likely vision-capable, sorted first)\n" +
-                    string.Join("\n", models.Take(20).Select(m => (AutoCaptioner.IsLikelyVisionModel(m) ? "  [vision] " : "           ") + m));
-                StatusText.Text = $"Detected {models.Count} models on {endpoint}. Selected '{CapModelBox.Text}'.";
+
+                if (!silent)
+                {
+                    int visionCount = models.Count(AutoCaptioner.IsLikelyVisionModel);
+                    PrepLogBox.Text = $"[DETECTED {models.Count} MODELS ON {endpoint}] ({visionCount} vision-capable, fastest verified vision sorted first)\n" +
+                        string.Join("\n", models.Take(20).Select(m => (AutoCaptioner.IsLikelyVisionModel(m) ? "  [vision] " : "           ") + m));
+                    StatusText.Text = $"Detected {models.Count} models on {endpoint}. Selected '{CapModelBox.Text}'.";
+                }
+                else
+                {
+                    StatusText.Text = $"Ready — Auto-detected vision model '{CapModelBox.Text}' on {endpoint}.";
+                }
             }
-            else
+            else if (!silent)
             {
                 PrepLogBox.Text = $"No models returned by {endpoint}.";
                 StatusText.Text = $"No models found on {endpoint}.";
@@ -579,8 +604,11 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            PrepLogBox.Text = $"Model detection error ({endpoint}): {ex.Message}";
-            StatusText.Text = $"Model detection failed: {ex.Message}";
+            if (!silent)
+            {
+                PrepLogBox.Text = $"Model detection error ({endpoint}): {ex.Message}";
+                StatusText.Text = $"Model detection failed: {ex.Message}";
+            }
         }
         finally
         {

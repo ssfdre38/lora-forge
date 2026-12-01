@@ -530,8 +530,8 @@
                                             <ColumnDefinition Width="1*"/>
                                         </Grid.ColumnDefinitions>
                                         <StackPanel Grid.Column="0" Margin="0,0,8,0">
-                                            <TextBlock Text="Model Name" Foreground="#94A3B8" FontSize="11"/>
-                                            <TextBox x:Name="CapModelBox" Text="llava"/>
+                                            <TextBlock Text="Model Name (auto-detected)" Foreground="#94A3B8" FontSize="11"/>
+                                            <TextBox x:Name="CapModelBox" Text="auto"/>
                                         </StackPanel>
                                         <StackPanel Grid.Column="1">
                                             <TextBlock Text="Detected Endpoint Models" Foreground="#94A3B8" FontSize="11"/>

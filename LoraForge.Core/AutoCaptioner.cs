@@ -28,7 +28,7 @@ public static class AutoCaptioner
 
     private sealed class FatalEndpointException(string message) : Exception(message);
 
-    /// <summary>Queries Ollama (/api/tags) or OpenAI-compatible (/v1/models) to list installed models, prioritizing vision-capable models.</summary>
+    /// <summary>Queries Ollama (/api/tags + optional /api/show capability probe) or OpenAI-compatible (/v1/models) to list installed models, prioritizing fast vision-capable models.</summary>
     public static async Task<IReadOnlyList<string>> ListModelsAsync(
         string endpointUrl,
         string? apiKey = null,
@@ -38,17 +38,18 @@ public static class AutoCaptioner
         string baseUrl = (endpointUrl ?? "http://127.0.0.1:11434").Trim().TrimEnd('/');
         bool openAi = IsOpenAiCompatibleEndpoint(baseUrl);
 
+        string root;
         string uri;
         if (openAi)
         {
-            string root = baseUrl.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase)
+            root = baseUrl.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase)
                 ? baseUrl[..^"/chat/completions".Length]
                 : baseUrl;
             uri = $"{root.TrimEnd('/')}/models";
         }
         else
         {
-            string root = baseUrl.EndsWith("/api/generate", StringComparison.OrdinalIgnoreCase)
+            root = baseUrl.EndsWith("/api/generate", StringComparison.OrdinalIgnoreCase)
                 ? baseUrl[..^"/api/generate".Length]
                 : baseUrl;
             uri = $"{root.TrimEnd('/')}/api/tags";
@@ -71,7 +72,7 @@ public static class AutoCaptioner
             throw new HttpRequestException($"HTTP {(int)resp.StatusCode} from {uri}: {Truncate(body, 200)}");
         }
 
-        var models = new List<string>();
+        var entries = new List<(string Name, long SizeBytes)>();
         using JsonDocument doc = JsonDocument.Parse(body);
         if (openAi)
         {
@@ -81,7 +82,7 @@ public static class AutoCaptioner
                 {
                     if (el.TryGetProperty("id", out var id) && id.GetString() is string name && !string.IsNullOrWhiteSpace(name))
                     {
-                        models.Add(name);
+                        entries.Add((name, 0));
                     }
                 }
             }
@@ -94,16 +95,68 @@ public static class AutoCaptioner
                 {
                     if (el.TryGetProperty("name", out var n) && n.GetString() is string name && !string.IsNullOrWhiteSpace(name))
                     {
-                        models.Add(name);
+                        long size = el.TryGetProperty("size", out var sz) && sz.TryGetInt64(out long s) ? s : 0;
+                        entries.Add((name, size));
                     }
                 }
             }
         }
 
-        return models
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderByDescending(GetVisionRank)
-            .ThenBy(m => m, StringComparer.OrdinalIgnoreCase)
+        var deduped = entries
+            .GroupBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .ToList();
+
+        // For live Ollama endpoints (not mocked tests without /api/show), probe top candidates' real `capabilities` for `"vision"`.
+        var confirmedVision = new ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        if (!openAi && httpHandler is null)
+        {
+            string showUri = $"{root.TrimEnd('/')}/api/show";
+            var probeTargets = deduped
+                .Where(e => GetVisionRank(e.Name) > 0)
+                .OrderByDescending(e => GetVisionRank(e.Name))
+                .ThenBy(e => e.SizeBytes > 0 ? e.SizeBytes : long.MaxValue)
+                .Take(12)
+                .ToList();
+
+            await Parallel.ForEachAsync(probeTargets, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, async (item, token) =>
+            {
+                try
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Post, showUri)
+                    {
+                        Content = new StringContent(JsonSerializer.Serialize(new { model = item.Name }), Utf8NoBom, "application/json")
+                    };
+                    using var showResp = await http.SendAsync(req, token).ConfigureAwait(false);
+                    if (!showResp.IsSuccessStatusCode) return;
+                    string showText = await showResp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+                    using var showDoc = JsonDocument.Parse(showText);
+                    if (showDoc.RootElement.TryGetProperty("capabilities", out var caps) && caps.ValueKind == JsonValueKind.Array)
+                    {
+                        bool hasVision = caps.EnumerateArray().Any(c =>
+                            c.ValueKind == JsonValueKind.String &&
+                            string.Equals(c.GetString(), "vision", StringComparison.OrdinalIgnoreCase));
+                        confirmedVision[item.Name] = hasVision;
+                    }
+                }
+                catch { }
+            }).ConfigureAwait(false);
+        }
+
+        int EffectiveRank(string name)
+        {
+            if (confirmedVision.TryGetValue(name, out bool verified))
+            {
+                return verified ? 3 : 0;
+            }
+            return GetVisionRank(name);
+        }
+
+        return deduped
+            .OrderByDescending(e => EffectiveRank(e.Name))
+            .ThenBy(e => EffectiveRank(e.Name) == 3 ? (e.SizeBytes > 0 ? e.SizeBytes : long.MaxValue) : 0L)
+            .ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(e => e.Name)
             .ToList();
     }
 
@@ -138,9 +191,22 @@ public static class AutoCaptioner
             throw new DirectoryNotFoundException($"Dataset directory not found: {options.DatasetDirectory}");
         }
 
+        // Auto-detect the best available vision model when ModelName is empty or "auto".
+        string resolvedModel = options.ModelName?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(resolvedModel) || resolvedModel.Equals("auto", StringComparison.OrdinalIgnoreCase))
+        {
+            var detected = await ListModelsAsync(options.EndpointUrl, options.ApiKey, ct, httpHandler).ConfigureAwait(false);
+            if (detected.Count == 0)
+            {
+                throw new InvalidOperationException($"No models detected on {options.EndpointUrl}. Pull or load a vision model first.");
+            }
+            resolvedModel = detected[0];
+        }
+        AutoCaptionOptions effectiveOptions = options with { ModelName = resolvedModel };
+
         // Fast header-only scan (no SHA-256 hashing needed for captioning).
         var report = DatasetScanner.Scan(
-            options.DatasetDirectory,
+            effectiveOptions.DatasetDirectory,
             new DatasetScanOptions { ComputeContentHashes = false },
             ct: ct);
 
@@ -204,8 +270,8 @@ public static class AutoCaptioner
                     }
                 }
 
-                string rawCaption = await RequestCaptionAsync(http, entry, options, linkedCt).ConfigureAwait(false);
-                string cleanCaption = NormalizeCaption(rawCaption, options.TriggerWord);
+                string rawCaption = await RequestCaptionAsync(http, entry, effectiveOptions, linkedCt).ConfigureAwait(false);
+                string cleanCaption = NormalizeCaption(rawCaption, effectiveOptions.TriggerWord);
                 if (string.IsNullOrWhiteSpace(cleanCaption))
                 {
                     throw new InvalidOperationException("Vision model returned an empty caption.");
@@ -254,6 +320,7 @@ public static class AutoCaptioner
 
         return new AutoCaptionSummary
         {
+            ResolvedModelName = resolvedModel,
             TotalImages = total,
             CaptionedCount = captioned,
             SkippedExistingCount = skipped,

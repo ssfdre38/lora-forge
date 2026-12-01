@@ -329,12 +329,13 @@ public sealed record AutoCaptionOptions
 {
     public required string DatasetDirectory { get; init; }
     public string EndpointUrl { get; init; } = "http://127.0.0.1:11434";
-    public string ModelName { get; init; } = "llava";
+    /// <summary>Model tag to use; when blank or "auto", automatically selects the best detected vision model from the endpoint.</summary>
+    public string ModelName { get; init; } = "auto";
     public string? ApiKey { get; init; }
     public string TriggerWord { get; init; } = "";
     public string Prompt { get; init; } = "Describe this image concisely as comma-separated visual tags for diffusion LoRA training. Focus on subject, clothing, pose, lighting, camera angle, and art style. Output only tags without preamble.";
     public bool OverwriteExisting { get; init; } = false;
-    public int MaxConcurrency { get; init; } = 2;
+    public int MaxConcurrency { get; init; } = 1;
     public int TimeoutSeconds { get; init; } = 90;
     public int MaxImages { get; init; } = 0;
 }
@@ -342,6 +343,7 @@ public sealed record AutoCaptionOptions
 /// <summary>Summary produced after running batch auto-captioning.</summary>
 public sealed record AutoCaptionSummary
 {
+    public string ResolvedModelName { get; init; } = "";
     public int TotalImages { get; init; }
     public int CaptionedCount { get; init; }
     public int SkippedExistingCount { get; init; }

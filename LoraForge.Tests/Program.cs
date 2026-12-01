@@ -493,6 +493,33 @@ public static class TestRunner
 
         Assert(!string.IsNullOrWhiteSpace(summary.AbortedReason), "Expected AbortedReason on HTTP 404");
         Assert(callCount == 1, $"Expected fail-fast after 1 HTTP call instead of 25, got {callCount}");
+
+        // 4. Verify ModelName="auto" resolves model dynamically via /api/tags before generating captions.
+        string autoDs = Path.Combine(root, "auto_model_ds");
+        Directory.CreateDirectory(autoDs);
+        File.WriteAllBytes(Path.Combine(autoDs, "sample.png"), MakeFakePng(512, 512, 9));
+
+        var autoHandler = new MockVisionHandler(req =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/api/tags")
+            {
+                return """{"models":[{"name":"phi:latest"},{"name":"gemma4-nano:e2b-multimodal"}]}""";
+            }
+            string reqBody = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            Assert(reqBody.Contains("gemma4-nano:e2b-multimodal"), $"Expected auto-detected vision model in generate call, got: {reqBody}");
+            return """{"response":"vibrant anime portrait, studio lighting"}""";
+        });
+
+        var autoRes = await AutoCaptioner.CaptionDirectoryAsync(new AutoCaptionOptions
+        {
+            DatasetDirectory = autoDs,
+            EndpointUrl = "http://127.0.0.1:11434",
+            ModelName = "auto",
+            TriggerWord = "auto_tok"
+        }, httpHandler: autoHandler);
+
+        Assert(autoRes.ResolvedModelName == "gemma4-nano:e2b-multimodal", $"Unexpected ResolvedModelName: {autoRes.ResolvedModelName}");
+        Assert(autoRes.CaptionedCount == 1, $"Expected 1 captioned image, got {autoRes.CaptionedCount}");
     }
 
     private static void TestSafeTensorsPeftWarning(string root)
