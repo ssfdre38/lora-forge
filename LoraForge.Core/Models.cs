@@ -74,6 +74,8 @@ public sealed record DatasetScanOptions
     public bool ComputeContentHashes { get; init; } = true;
     public bool ComputePerceptualHashes { get; init; } = false;
     public int MaxNearDuplicateDistance { get; init; } = 6;
+    /// <summary>Loads and updates a local .loraforge-index.json metadata/hash cache to skip re-hashing unchanged files.</summary>
+    public bool UsePersistentIndex { get; init; } = true;
 
     public int EffectiveMaxBucketResolution =>
         MaxBucketResolution is > 0 ? MaxBucketResolution.Value : Math.Max(1024, TargetResolution * 2);
@@ -92,6 +94,7 @@ public sealed record MediaEntry
     public int Width { get; init; }
     public int Height { get; init; }
     public string? Sha256 { get; init; }
+    public string? DuplicateOf { get; init; }
     public ulong? PerceptualHash { get; init; }
     public string? NearDuplicateOf { get; init; }
     public bool HasCaption { get; init; }
@@ -125,6 +128,9 @@ public sealed record DatasetAuditReport
     public int ImagesWithCaptions { get; init; }
     public long TotalBytes { get; init; }
     public long CleanBytes { get; init; }
+    public int IndexCacheHits { get; init; }
+    public int IndexCacheMisses { get; init; }
+    public string? IndexFilePath { get; init; }
     public IReadOnlyDictionary<string, int> ExtensionCounts { get; init; } = new Dictionary<string, int>();
     public IReadOnlyDictionary<string, int> BucketCounts { get; init; } = new Dictionary<string, int>();
     public IReadOnlyDictionary<string, int> SubfolderCleanCounts { get; init; } = new Dictionary<string, int>();
@@ -344,6 +350,9 @@ public sealed record AutoCaptionOptions
     public CaptionStyle Style { get; init; } = CaptionStyle.BooruTags;
     public string Prompt { get; init; } = AutoCaptioner.GetPresetPrompt(CaptionStyle.BooruTags);
     public bool OverwriteExisting { get; init; } = false;
+    public bool SkipDuplicates { get; init; } = true;
+    public bool SkipNearDuplicates { get; init; } = false;
+    public bool UsePersistentIndex { get; init; } = true;
     public bool RejectRefusals { get; init; } = true;
     public bool SyncMetadataJsonl { get; init; } = true;
     public int MaxTagCount { get; init; } = 40;
@@ -363,6 +372,8 @@ public sealed record AutoCaptionSummary
     public int TotalImages { get; init; }
     public int CaptionedCount { get; init; }
     public int SkippedExistingCount { get; init; }
+    public int SkippedDuplicateCount { get; init; }
+    public int IndexCacheHits { get; init; }
     public int RefusedCount { get; init; }
     public int FailedCount { get; init; }
     public bool MetadataJsonlSynced { get; init; }
@@ -379,4 +390,39 @@ public sealed record SingleCaptionTestResult
     public required string NormalizedCaption { get; init; }
     public bool WasRefusal { get; init; }
     public long ElapsedMilliseconds { get; init; }
+}
+
+/// <summary>Cached image metadata and hash tuple stored inside .loraforge-index.json.</summary>
+public sealed record DatasetIndexEntry
+{
+    public long SizeBytes { get; init; }
+    public long LastWriteUtcTicks { get; init; }
+    public MediaFormat Format { get; init; }
+    public MediaKind Kind { get; init; }
+    public int Width { get; init; }
+    public int Height { get; init; }
+    public string? Sha256 { get; init; }
+    public ulong? PerceptualHash { get; init; }
+    public string? PerceptualHashSource { get; init; }
+}
+
+/// <summary>Grouped duplicate cluster recorded in .loraforge-index.json for rapid lookup.</summary>
+public sealed record DuplicateGroupEntry
+{
+    public required string PrimaryRelativePath { get; init; }
+    public required string MatchType { get; init; }
+    public string? Sha256 { get; init; }
+    public IReadOnlyList<string> Duplicates { get; init; } = Array.Empty<string>();
+}
+
+/// <summary>Persistent dataset metadata and hash index stored as .loraforge-index.json in a dataset root.</summary>
+public sealed record DatasetIndexDocument
+{
+    public int SchemaVersion { get; init; } = 1;
+    public DateTimeOffset UpdatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+    public int StaticImageCount { get; init; }
+    public int DuplicateCount { get; init; }
+    public int NearDuplicateCount { get; init; }
+    public Dictionary<string, DatasetIndexEntry> Entries { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<DuplicateGroupEntry> DuplicateGroups { get; init; } = new();
 }

@@ -150,6 +150,7 @@ public partial class MainWindow : Window
         double maxAr = double.TryParse(ScanMaxAspectBox.Text, CultureInfo.InvariantCulture, out double ar) ? ar : 2.2;
         bool hash = ScanHashCheck.IsChecked == true;
         bool nearDupe = ScanNearDupeCheck.IsChecked == true;
+        bool useIndex = ScanUseIndexCheck.IsChecked == true;
 
         var opts = new DatasetScanOptions
         {
@@ -157,7 +158,8 @@ public partial class MainWindow : Window
             MinShortSide = minSide,
             MaxAspectRatio = maxAr,
             ComputeContentHashes = hash,
-            ComputePerceptualHashes = nearDupe
+            ComputePerceptualHashes = nearDupe,
+            UsePersistentIndex = useIndex
         };
 
         var progress = new Progress<int>(cnt => StatusText.Text = $"Scanned {cnt:N0} files...");
@@ -167,7 +169,10 @@ public partial class MainWindow : Window
             var report = await Task.Run(() => DatasetScanner.Scan(rootDir, opts, progress, ct, WicPerceptualHasher.ComputeDHash64), ct);
             _lastReport = report;
             BindAuditReport(report);
-            StatusText.Text = $"Scan complete: {report.CuratedCleanCount:N0} clean candidates out of {report.TotalFiles:N0} files ({LoraForge.Core.Program.FormatSize(report.CleanBytes)}).";
+            string cacheNote = opts.UsePersistentIndex
+                ? $" | Index: {report.IndexCacheHits:N0} cached / {report.IndexCacheMisses:N0} hashed"
+                : string.Empty;
+            StatusText.Text = $"Scan complete: {report.CuratedCleanCount:N0} clean candidates out of {report.TotalFiles:N0} files ({LoraForge.Core.Program.FormatSize(report.CleanBytes)}){cacheNote}.";
         }
         catch (OperationCanceledException)
         {
@@ -509,7 +514,12 @@ public partial class MainWindow : Window
         try
         {
             var summary = await Task.Run(
-                () => AutoCaptioner.CaptionDirectoryAsync(opts, progress, ct, imagePreprocessor: WicPerceptualHasher.PrepareVisionJpeg),
+                () => AutoCaptioner.CaptionDirectoryAsync(
+                    opts,
+                    progress,
+                    ct,
+                    imagePreprocessor: WicPerceptualHasher.PrepareVisionJpeg,
+                    perceptualHashProvider: WicPerceptualHasher.ComputeDHash64),
                 ct);
             var sb = new StringBuilder(PrepLogBox.Text);
             if (!string.IsNullOrWhiteSpace(summary.ResolvedModelName))
@@ -520,7 +530,7 @@ public partial class MainWindow : Window
             {
                 sb.AppendLine($"[STOPPED EARLY] {summary.AbortedReason}");
             }
-            sb.AppendLine($"Total Images   : {summary.TotalImages:N0}");
+            sb.AppendLine($"Total Images   : {summary.TotalImages:N0} (Skipped Dupes: {summary.SkippedDuplicateCount:N0} | Index Hits: {summary.IndexCacheHits:N0})");
             sb.AppendLine($"Captioned      : {summary.CaptionedCount:N0}");
             sb.AppendLine($"Skipped        : {summary.SkippedExistingCount:N0}");
             sb.AppendLine($"Refused (safe) : {summary.RefusedCount:N0}");
@@ -533,7 +543,7 @@ public partial class MainWindow : Window
             PrepLogBox.Text = sb.ToString();
             StatusText.Text = !string.IsNullOrWhiteSpace(summary.AbortedReason)
                 ? $"Auto-caption stopped early: {summary.AbortedReason}"
-                : $"Auto-caption complete: {summary.CaptionedCount:N0} written, {summary.RefusedCount:N0} refused, {summary.FailedCount:N0} failed.";
+                : $"Auto-caption complete: {summary.CaptionedCount:N0} written, {summary.SkippedDuplicateCount:N0} dupes skipped, {summary.RefusedCount:N0} refused, {summary.FailedCount:N0} failed.";
         }
         catch (OperationCanceledException)
         {
@@ -579,6 +589,9 @@ public partial class MainWindow : Window
             MaxConcurrency = int.TryParse(CapConcurrencyBox.Text, out int c) ? Math.Clamp(c, 1, 16) : 1,
             MaxImages = int.TryParse(CapMaxBox.Text, out int mx) ? Math.Max(0, mx) : 0,
             OverwriteExisting = CapOverwriteCheck.IsChecked == true,
+            SkipDuplicates = CapSkipDupesCheck.IsChecked == true,
+            SkipNearDuplicates = CapSkipNearDupesCheck.IsChecked == true,
+            UsePersistentIndex = ScanUseIndexCheck.IsChecked == true,
             RejectRefusals = CapRejectRefusalsCheck.IsChecked == true
         };
     }
@@ -1085,7 +1098,8 @@ public partial class MainWindow : Window
                 MinShortSide = minSide,
                 MaxAspectRatio = maxAr,
                 ComputeContentHashes = ScanHashCheck.IsChecked == true,
-                ComputePerceptualHashes = ScanNearDupeCheck.IsChecked == true
+                ComputePerceptualHashes = ScanNearDupeCheck.IsChecked == true,
+                UsePersistentIndex = ScanUseIndexCheck.IsChecked == true
             },
             Prep = new DatasetPrepOptions
             {
@@ -1144,6 +1158,7 @@ public partial class MainWindow : Window
             ScanMaxAspectBox.Text = proj.Scan.MaxAspectRatio.ToString("0.##", CultureInfo.InvariantCulture);
             ScanHashCheck.IsChecked = proj.Scan.ComputeContentHashes;
             ScanNearDupeCheck.IsChecked = proj.Scan.ComputePerceptualHashes;
+            ScanUseIndexCheck.IsChecked = proj.Scan.UsePersistentIndex;
 
             PrepTriggerBox.Text = proj.Prep.TriggerWord;
             PrepRepeatsBox.Text = proj.Prep.Repeats.ToString();
@@ -1171,6 +1186,8 @@ public partial class MainWindow : Window
             CapConcurrencyBox.Text = proj.AutoCaption.MaxConcurrency.ToString();
             CapMaxBox.Text = proj.AutoCaption.MaxImages.ToString();
             CapOverwriteCheck.IsChecked = proj.AutoCaption.OverwriteExisting;
+            CapSkipDupesCheck.IsChecked = proj.AutoCaption.SkipDuplicates;
+            CapSkipNearDupesCheck.IsChecked = proj.AutoCaption.SkipNearDuplicates;
             CapRejectRefusalsCheck.IsChecked = proj.AutoCaption.RejectRefusals;
 
             EmitNameBox.Text = proj.Training.ProjectName;

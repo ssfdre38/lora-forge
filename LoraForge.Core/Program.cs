@@ -43,7 +43,7 @@ public static class Program
     {
         if (args.Length == 0)
         {
-            Console.Error.WriteLine("Usage: lora-forge scan <dataset_dir> [--res 512|1024] [--min-side 384] [--max-aspect 2.2] [--no-hash] [--near-dupes] [--hamming 6] [--json]");
+            Console.Error.WriteLine("Usage: lora-forge scan <dataset_dir> [--res 512|1024] [--min-side 384] [--max-aspect 2.2] [--no-hash] [--near-dupes] [--hamming 6] [--no-index] [--json]");
             return 2;
         }
 
@@ -56,7 +56,8 @@ public static class Program
             MaxAspectRatio = GetDoubleArg(args, "--max-aspect", 2.20),
             ComputeContentHashes = !HasFlag(args, "--no-hash"),
             ComputePerceptualHashes = HasFlag(args, "--near-dupes"),
-            MaxNearDuplicateDistance = GetIntArg(args, "--hamming", 6)
+            MaxNearDuplicateDistance = GetIntArg(args, "--hamming", 6),
+            UsePersistentIndex = !HasFlag(args, "--no-index")
         };
 
         var report = DatasetScanner.Scan(dir, opts);
@@ -78,6 +79,9 @@ public static class Program
                 report.ImagesWithCaptions,
                 report.TotalBytes,
                 report.CleanBytes,
+                report.IndexCacheHits,
+                report.IndexCacheMisses,
+                report.IndexFilePath,
                 report.ExtensionCounts,
                 report.BucketCounts,
                 report.SubfolderCleanCounts
@@ -99,6 +103,10 @@ public static class Program
         Console.WriteLine($"  Low-Res Outliers    : {report.LowResCount:N0} (<{opts.MinShortSide}px)");
         Console.WriteLine($"  Aspect Outliers     : {report.ExtremeAspectCount:N0} (>{opts.MaxAspectRatio:0.0}x)");
         Console.WriteLine($"  Captioned Images    : {report.ImagesWithCaptions:N0} / {report.StaticImageCount:N0}");
+        if (opts.UsePersistentIndex)
+        {
+            Console.WriteLine($"  Index Cache         : {report.IndexCacheHits:N0} cached / {report.IndexCacheMisses:N0} hashed ({DatasetIndexStore.IndexFileName})");
+        }
 
         if (report.BucketCounts.Count > 0)
         {
@@ -126,7 +134,8 @@ public static class Program
             MinShortSide = GetIntArg(args, "--min-side", res >= 1024 ? 640 : 384),
             MaxAspectRatio = GetDoubleArg(args, "--max-aspect", 2.20),
             ComputePerceptualHashes = HasFlag(args, "--near-dupes"),
-            MaxNearDuplicateDistance = GetIntArg(args, "--hamming", 6)
+            MaxNearDuplicateDistance = GetIntArg(args, "--hamming", 6),
+            UsePersistentIndex = !HasFlag(args, "--no-index")
         };
         var report = DatasetScanner.Scan(src, scanOpts);
 
@@ -173,7 +182,7 @@ public static class Program
 
         if (args.Length < 1)
         {
-            Console.Error.WriteLine("Usage: lora-forge caption <dataset_dir> [--endpoint http://127.0.0.1:11434] [--model auto|<name>] [--style booru|natural|concept] [--prompt \"...\"] [--trigger word] [--concurrency 1] [--max 0] [--max-edge 512] [--overwrite] [--allow-refusals] [--list-models]");
+            Console.Error.WriteLine("Usage: lora-forge caption <dataset_dir> [--endpoint http://127.0.0.1:11434] [--model auto|<name>] [--style booru|natural|concept] [--prompt \"...\"] [--trigger word] [--concurrency 1] [--max 0] [--max-edge 512] [--overwrite] [--include-dupes] [--skip-near-dupes] [--no-index] [--allow-refusals] [--list-models]");
             return 2;
         }
 
@@ -199,6 +208,9 @@ public static class Program
             MaxVisionEdge = GetIntArg(args, "--max-edge", 512),
             OllamaNumCtx = GetIntArg(args, "--num-ctx", 2048),
             OverwriteExisting = HasFlag(args, "--overwrite"),
+            SkipDuplicates = !HasFlag(args, "--include-dupes"),
+            SkipNearDuplicates = HasFlag(args, "--skip-near-dupes"),
+            UsePersistentIndex = !HasFlag(args, "--no-index"),
             RejectRefusals = !HasFlag(args, "--allow-refusals")
         };
 
@@ -222,7 +234,7 @@ public static class Program
         {
             Console.Error.WriteLine($"  [STOPPED EARLY] {summary.AbortedReason}");
         }
-        Console.WriteLine($"Captioning complete: {summary.CaptionedCount:N0} written, {summary.SkippedExistingCount:N0} skipped, {summary.RefusedCount:N0} refused, {summary.FailedCount:N0} failed | JSONL sync: {(summary.MetadataJsonlSynced ? "Yes" : "N/A")}");
+        Console.WriteLine($"Captioning complete: {summary.CaptionedCount:N0} written, {summary.SkippedExistingCount:N0} existing, {summary.SkippedDuplicateCount:N0} dupes skipped, {summary.RefusedCount:N0} refused, {summary.FailedCount:N0} failed | index hits: {summary.IndexCacheHits:N0} | JSONL sync: {(summary.MetadataJsonlSynced ? "Yes" : "N/A")}");
         foreach (string err in summary.Errors.Take(10))
         {
             Console.Error.WriteLine($"  [err] {err}");
@@ -477,9 +489,9 @@ public static class Program
         Console.WriteLine("""
             LoRA Forge — Zero-Bloat Diffusion Dataset Prep, Tag Hygiene, Auto-Caption & Cloud Training CLI (.NET 10)
             Commands:
-              scan        <dir> [--res 512|1024] [--min-side 384] [--max-aspect 2.2] [--no-hash] [--near-dupes] [--json]
-              prep        <src> <dst> [--trigger word] [--repeats 5] [--res 512] [--flat] [--hardlink] [--near-dupes] [--dry-run]
-              caption     <dir> [--endpoint http://127.0.0.1:11434] [--model llava] [--trigger word] [--concurrency 2] [--overwrite]
+              scan        <dir> [--res 512|1024] [--min-side 384] [--max-aspect 2.2] [--no-hash] [--near-dupes] [--no-index] [--json]
+              prep        <src> <dst> [--trigger word] [--repeats 5] [--res 512] [--flat] [--hardlink] [--near-dupes] [--no-index] [--dry-run]
+              caption     <dir> [--endpoint http://127.0.0.1:11434] [--model auto] [--trigger word] [--concurrency 1] [--include-dupes] [--skip-near-dupes] [--no-index] [--overwrite]
               tags        <dir> [--top 25] [--prepend word] [--strip "a,b"] [--strip-noise] [--replace "old=new"] [--spaces] [--dry-run]
               emit        <out_dir> [--profile file.loraforge.json] [--name lora_v1] [--arch sd15|sdxl|ponyxl|flux1] [--backend cuda|tpu] [--tpu-type v6e-4]
               inspect     <adapter.safetensors> [--write-sidecar] [--trigger word]

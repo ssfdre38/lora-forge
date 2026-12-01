@@ -324,20 +324,21 @@
                                     <Button x:Name="ScanCancelBtn" Grid.Column="3" Content="Cancel" Style="{StaticResource SecondaryBtn}" IsEnabled="False" Click="CancelActiveOp_Click"/>
                                 </Grid>
 
-                                <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,12,0,0">
-                                    <TextBlock Text="Target Res:" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,0,6,0"/>
-                                    <ComboBox x:Name="ScanTargetResBox" Width="90" SelectedIndex="0" Margin="0,0,16,0">
+                                <WrapPanel Grid.Row="1" Margin="0,12,0,0">
+                                    <TextBlock Text="Target Res:" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,2,6,2"/>
+                                    <ComboBox x:Name="ScanTargetResBox" Width="84" SelectedIndex="0" Margin="0,2,14,2">
                                         <ComboBoxItem Content="512"/>
                                         <ComboBoxItem Content="768"/>
                                         <ComboBoxItem Content="1024"/>
                                     </ComboBox>
-                                    <TextBlock Text="Min Short Side (px):" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,0,6,0"/>
-                                    <TextBox x:Name="ScanMinSideBox" Width="70" Text="384" Margin="0,0,16,0"/>
-                                    <TextBlock Text="Max Aspect Ratio:" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,0,6,0"/>
-                                    <TextBox x:Name="ScanMaxAspectBox" Width="64" Text="2.2" Margin="0,0,16,0"/>
-                                    <CheckBox x:Name="ScanHashCheck" Content="SHA-256 Dedupe" IsChecked="True" Margin="0,0,14,0"/>
-                                    <CheckBox x:Name="ScanNearDupeCheck" Content="Near-Dupes (dHash)" IsChecked="False" Margin="0" ToolTip="Compute 64-bit perceptual dHash via Windows WIC to catch resized/re-encoded duplicates (keeps higher-res copy)"/>
-                                </StackPanel>
+                                    <TextBlock Text="Min Short Side (px):" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,2,6,2"/>
+                                    <TextBox x:Name="ScanMinSideBox" Width="64" Text="384" Margin="0,2,14,2"/>
+                                    <TextBlock Text="Max Aspect Ratio:" VerticalAlignment="Center" Foreground="#94A3B8" Margin="0,2,6,2"/>
+                                    <TextBox x:Name="ScanMaxAspectBox" Width="58" Text="2.2" Margin="0,2,14,2"/>
+                                    <CheckBox x:Name="ScanHashCheck" Content="SHA-256 Dedupe" IsChecked="True" VerticalAlignment="Center" Margin="0,2,12,2"/>
+                                    <CheckBox x:Name="ScanNearDupeCheck" Content="Near-Dupes (dHash)" IsChecked="False" VerticalAlignment="Center" Margin="0,2,12,2" ToolTip="Compute 64-bit perceptual dHash via Windows WIC to catch resized/re-encoded duplicates (keeps higher-res copy)"/>
+                                    <CheckBox x:Name="ScanUseIndexCheck" Content="Cache Index" IsChecked="True" VerticalAlignment="Center" Margin="0,2,0,2" ToolTip="Reuse &amp; save .loraforge-index.json in dataset folder so unchanged files skip re-hashing"/>
+                                </WrapPanel>
                             </Grid>
                         </Border>
 
@@ -564,10 +565,12 @@
                                     <TextBlock Text="Caption Prompt (editable — saved in project profile)" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,3"/>
                                     <TextBox x:Name="CapPromptBox" TextWrapping="Wrap" Height="54" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" FontSize="11.5" Margin="0,0,0,6"/>
 
-                                    <StackPanel Orientation="Horizontal">
+                                    <WrapPanel>
                                         <CheckBox x:Name="CapOverwriteCheck" Content="Overwrite existing .txt" IsChecked="False" Margin="0,2,14,2"/>
-                                        <CheckBox x:Name="CapRejectRefusalsCheck" Content="Reject VLM refusals" IsChecked="True" Margin="0,2,0,2" ToolTip="Never write 'I cannot describe this image...' into training .txt files"/>
-                                    </StackPanel>
+                                        <CheckBox x:Name="CapRejectRefusalsCheck" Content="Reject VLM refusals" IsChecked="True" Margin="0,2,14,2" ToolTip="Never write 'I cannot describe this image...' into training .txt files"/>
+                                        <CheckBox x:Name="CapSkipDupesCheck" Content="Skip exact dupes (SHA-256)" IsChecked="True" Margin="0,2,14,2" ToolTip="Skip exact duplicate hashes using .loraforge-index.json before sending frames to VLM"/>
+                                        <CheckBox x:Name="CapSkipNearDupesCheck" Content="Skip near-dupes (dHash)" IsChecked="False" Margin="0,2,0,2" ToolTip="Skip lower-resolution perceptual near-duplicates using 64-bit dHash"/>
+                                    </WrapPanel>
 
                                     <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
                                         <Button x:Name="TestCaptionBtn" Content="Test 1 Image" Style="{StaticResource SecondaryBtn}" Margin="0,0,8,0" Click="TestSingleCaption_Click" ToolTip="Run 1 non-destructive sample caption to preview output &amp; speed"/>

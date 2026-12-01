@@ -35,8 +35,20 @@ public static class DatasetScanner
 
         options ??= new DatasetScanOptions();
         Func<string, ulong?> hashFunc = perceptualHashProvider ?? PerceptualHasher.TryComputeDHash64;
+        string hashSource = perceptualHashProvider is null ? "core" : "ext";
 
-        var allPaths = Directory.EnumerateFiles(fullRoot, "*", SearchOption.AllDirectories).ToArray();
+        DatasetIndexDocument? existingIndex = null;
+        bool indexExisted = false;
+        string? indexPath = null;
+        if (options.UsePersistentIndex)
+        {
+            indexPath = DatasetIndexStore.GetIndexPath(fullRoot);
+            (existingIndex, indexExisted) = DatasetIndexStore.TryLoad(fullRoot);
+        }
+
+        var allPaths = Directory.EnumerateFiles(fullRoot, "*", SearchOption.AllDirectories)
+            .Where(p => !DatasetIndexStore.IsInternalMetadataFile(p))
+            .ToArray();
         var captionFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (string p in allPaths)
@@ -47,8 +59,10 @@ public static class DatasetScanner
             }
         }
 
-        var rawEntries = new MediaEntry[allPaths.Length];
+        var rawResults = new (MediaEntry Entry, DatasetIndexEntry? CacheRecord, bool CacheHit)[allPaths.Length];
         int completed = 0;
+        int cacheHits = 0;
+        int cacheMisses = 0;
 
         Parallel.For(0, allPaths.Length, new ParallelOptions
         {
@@ -56,7 +70,13 @@ public static class DatasetScanner
             CancellationToken = ct
         }, i =>
         {
-            rawEntries[i] = InspectSingleFile(fullRoot, allPaths[i], captionFiles, options, hashFunc);
+            var inspected = InspectSingleFile(fullRoot, allPaths[i], captionFiles, options, hashFunc, hashSource, existingIndex);
+            rawResults[i] = inspected;
+            if (inspected.CacheRecord is not null)
+            {
+                if (inspected.CacheHit) Interlocked.Increment(ref cacheHits);
+                else Interlocked.Increment(ref cacheMisses);
+            }
             int current = Interlocked.Increment(ref completed);
             if (progress is not null && (current % 250 == 0 || current == allPaths.Length))
             {
@@ -66,16 +86,21 @@ public static class DatasetScanner
 
         // Pass 1: Deterministic exact SHA-256 deduplication ordered by relative path.
         var seenHashes = new Dictionary<string, string>(StringComparer.Ordinal);
-        var ordered = rawEntries.OrderBy(e => e.RelativePath, StringComparer.OrdinalIgnoreCase).ToArray();
+        var ordered = rawResults.Select(r => r.Entry).OrderBy(e => e.RelativePath, StringComparer.OrdinalIgnoreCase).ToArray();
 
         for (int i = 0; i < ordered.Length; i++)
         {
             MediaEntry item = ordered[i];
             if (item.Kind == MediaKind.StaticImage && !string.IsNullOrEmpty(item.Sha256))
             {
-                if (!seenHashes.TryAdd(item.Sha256, item.RelativePath))
+                if (!seenHashes.TryAdd(item.Sha256, item.RelativePath) &&
+                    seenHashes.TryGetValue(item.Sha256, out string? primaryPath))
                 {
-                    ordered[i] = item with { Flags = item.Flags | ExclusionFlags.DuplicateHash };
+                    ordered[i] = item with
+                    {
+                        Flags = item.Flags | ExclusionFlags.DuplicateHash,
+                        DuplicateOf = primaryPath
+                    };
                 }
             }
         }
@@ -156,6 +181,48 @@ public static class DatasetScanner
             }
         }
 
+        string? savedIndexPath = null;
+        if (options.UsePersistentIndex)
+        {
+            var nextIndexEntries = new Dictionary<string, DatasetIndexEntry>(StringComparer.OrdinalIgnoreCase);
+            foreach (var res in rawResults)
+            {
+                if (res.CacheRecord is not null)
+                {
+                    nextIndexEntries[DatasetIndexStore.NormalizeKey(res.Entry.RelativePath)] = res.CacheRecord;
+                }
+            }
+
+            bool needsWrite = !indexExisted
+                || cacheMisses > 0
+                || existingIndex is null
+                || existingIndex.Entries.Count != nextIndexEntries.Count
+                || existingIndex.DuplicateCount != dupCount
+                || existingIndex.NearDuplicateCount != nearDupCount;
+
+            if (needsWrite)
+            {
+                var doc = new DatasetIndexDocument
+                {
+                    SchemaVersion = 1,
+                    UpdatedAtUtc = DateTimeOffset.UtcNow,
+                    StaticImageCount = staticCount,
+                    DuplicateCount = dupCount,
+                    NearDuplicateCount = nearDupCount,
+                    Entries = nextIndexEntries,
+                    DuplicateGroups = DatasetIndexStore.BuildDuplicateGroups(entries)
+                };
+                if (DatasetIndexStore.TrySave(fullRoot, doc))
+                {
+                    savedIndexPath = indexPath;
+                }
+            }
+            else
+            {
+                savedIndexPath = indexPath;
+            }
+        }
+
         return new DatasetAuditReport
         {
             RootDirectory = fullRoot,
@@ -174,6 +241,9 @@ public static class DatasetScanner
             ImagesWithCaptions = withCaptions,
             TotalBytes = totalBytes,
             CleanBytes = cleanBytes,
+            IndexCacheHits = cacheHits,
+            IndexCacheMisses = cacheMisses,
+            IndexFilePath = savedIndexPath,
             ExtensionCounts = extCounts,
             BucketCounts = bucketCounts,
             SubfolderCleanCounts = subfolderCleanCounts,
@@ -202,12 +272,14 @@ public static class DatasetScanner
         return (bw, bh);
     }
 
-    private static MediaEntry InspectSingleFile(
+    private static (MediaEntry Entry, DatasetIndexEntry? CacheRecord, bool CacheHit) InspectSingleFile(
         string fullRoot,
         string filePath,
         HashSet<string> captionFiles,
         DatasetScanOptions options,
-        Func<string, ulong?> perceptualHashProvider)
+        Func<string, ulong?> perceptualHashProvider,
+        string hashSource,
+        DatasetIndexDocument? existingIndex)
     {
         var fi = new FileInfo(filePath);
         string relPath = Path.GetRelativePath(fullRoot, filePath);
@@ -217,7 +289,7 @@ public static class DatasetScanner
 
         if (CaptionExtensions.Contains(ext))
         {
-            return new MediaEntry
+            return (new MediaEntry
             {
                 FullPath = filePath,
                 RelativePath = relPath,
@@ -227,25 +299,45 @@ public static class DatasetScanner
                 Format = MediaFormat.Unknown,
                 Kind = MediaKind.CaptionSidecar,
                 Flags = ExclusionFlags.None
-            };
+            }, null, false);
         }
+
+        long lastWriteTicks = fi.LastWriteTimeUtc.Ticks;
+        string indexKey = DatasetIndexStore.NormalizeKey(relPath);
+        DatasetIndexEntry? cached = null;
+        bool metadataMatch = existingIndex is not null
+            && existingIndex.Entries.TryGetValue(indexKey, out cached)
+            && cached is not null
+            && cached.SizeBytes == fi.Length
+            && cached.LastWriteUtcTicks == lastWriteTicks;
 
         if (KnownVideoExtensions.Contains(ext) && !ext.Equals(".gif", StringComparison.OrdinalIgnoreCase))
         {
-            return new MediaEntry
+            MediaFormat vidFormat = ext.Equals(".webm", StringComparison.OrdinalIgnoreCase) ? MediaFormat.WebM : MediaFormat.Mp4;
+            var vidEntry = new MediaEntry
             {
                 FullPath = filePath,
                 RelativePath = relPath,
                 Subfolder = subfolder,
                 SizeBytes = fi.Length,
                 Extension = ext,
-                Format = ext.Equals(".webm", StringComparison.OrdinalIgnoreCase) ? MediaFormat.WebM : MediaFormat.Mp4,
+                Format = vidFormat,
                 Kind = MediaKind.AnimatedOrVideo,
                 Flags = ExclusionFlags.NonStaticMedia
             };
+            var vidCache = new DatasetIndexEntry
+            {
+                SizeBytes = fi.Length,
+                LastWriteUtcTicks = lastWriteTicks,
+                Format = vidFormat,
+                Kind = MediaKind.AnimatedOrVideo
+            };
+            return (vidEntry, vidCache, metadataMatch);
         }
 
-        HeaderProbeResult probe = ImageHeaderParser.ParseFile(filePath);
+        HeaderProbeResult probe = metadataMatch
+            ? new HeaderProbeResult(cached!.Format, cached.Kind, cached.Width, cached.Height, cached.Kind == MediaKind.AnimatedOrVideo)
+            : ImageHeaderParser.ParseFile(filePath);
         ExclusionFlags flags = ExclusionFlags.None;
 
         if (probe.Kind == MediaKind.AnimatedOrVideo)
@@ -260,6 +352,8 @@ public static class DatasetScanner
         string? bucket = null;
         string? sha256 = null;
         ulong? dHash = null;
+        bool shaHit = false;
+        bool dHashHit = false;
         bool hasCaption = false;
         string? captionPreview = null;
 
@@ -282,12 +376,30 @@ public static class DatasetScanner
 
             if (options.ComputeContentHashes)
             {
-                sha256 = ImageHeaderParser.ComputeSha256Hex(filePath);
+                if (metadataMatch && !string.IsNullOrEmpty(cached!.Sha256))
+                {
+                    sha256 = cached.Sha256;
+                    shaHit = true;
+                }
+                else
+                {
+                    sha256 = ImageHeaderParser.ComputeSha256Hex(filePath);
+                }
             }
 
+            string? attemptedHashSource = metadataMatch ? cached!.PerceptualHashSource : null;
             if (options.ComputePerceptualHashes)
             {
-                dHash = perceptualHashProvider(filePath);
+                if (metadataMatch && (cached!.PerceptualHash.HasValue || string.Equals(cached.PerceptualHashSource, hashSource, StringComparison.Ordinal)))
+                {
+                    dHash = cached.PerceptualHash;
+                    dHashHit = true;
+                }
+                else
+                {
+                    dHash = perceptualHashProvider(filePath);
+                    attemptedHashSource = hashSource;
+                }
             }
 
             string txtSidecar = Path.ChangeExtension(filePath, ".txt");
@@ -301,9 +413,47 @@ public static class DatasetScanner
                 hasCaption = true;
                 captionPreview = ReadCaptionPreview(foundSidecar);
             }
+
+            var staticEntry = new MediaEntry
+            {
+                FullPath = filePath,
+                RelativePath = relPath,
+                Subfolder = subfolder,
+                SizeBytes = fi.Length,
+                Extension = ext,
+                Format = probe.Format,
+                Kind = probe.Kind,
+                Width = probe.Width,
+                Height = probe.Height,
+                Sha256 = sha256,
+                PerceptualHash = dHash,
+                HasCaption = hasCaption,
+                CaptionPreview = captionPreview,
+                BucketLabel = bucket,
+                Flags = flags
+            };
+
+            var staticCache = new DatasetIndexEntry
+            {
+                SizeBytes = fi.Length,
+                LastWriteUtcTicks = lastWriteTicks,
+                Format = probe.Format,
+                Kind = probe.Kind,
+                Width = probe.Width,
+                Height = probe.Height,
+                Sha256 = sha256 ?? (metadataMatch ? cached!.Sha256 : null),
+                PerceptualHash = dHash ?? (metadataMatch ? cached!.PerceptualHash : null),
+                PerceptualHashSource = attemptedHashSource
+            };
+
+            bool staticHit = metadataMatch
+                && (!options.ComputeContentHashes || shaHit)
+                && (!options.ComputePerceptualHashes || dHashHit);
+
+            return (staticEntry, staticCache, staticHit);
         }
 
-        return new MediaEntry
+        var entry = new MediaEntry
         {
             FullPath = filePath,
             RelativePath = relPath,
@@ -321,6 +471,21 @@ public static class DatasetScanner
             BucketLabel = bucket,
             Flags = flags
         };
+
+        var nextCache = new DatasetIndexEntry
+        {
+            SizeBytes = fi.Length,
+            LastWriteUtcTicks = lastWriteTicks,
+            Format = probe.Format,
+            Kind = probe.Kind,
+            Width = probe.Width,
+            Height = probe.Height,
+            Sha256 = sha256 ?? (metadataMatch ? cached!.Sha256 : null),
+            PerceptualHash = dHash ?? (metadataMatch ? cached!.PerceptualHash : null),
+            PerceptualHashSource = metadataMatch ? cached!.PerceptualHashSource : null
+        };
+
+        return (entry, nextCache, metadataMatch);
     }
 
     private static string ReadCaptionPreview(string sidecarPath)
