@@ -49,15 +49,22 @@ public static class AutoCaptioner
 
     private sealed class FatalEndpointException(string message) : Exception(message);
 
+    /// <summary>
+    /// Per-request system prompt sent to Ollama and OpenAI-compatible vision endpoints so custom persona
+    /// Modelfiles (e.g., companion models) act strictly as literal dataset taggers during caption runs.
+    /// </summary>
+    public const string DefaultSystemPrompt =
+        "You are a literal, objective image dataset tagger for diffusion model training. Output only the requested visual tags or factual description with no conversational filler, persona, or commentary.";
+
     /// <summary>Returns the recommended prompt preset for a given LoRA caption style.</summary>
     public static string GetPresetPrompt(CaptionStyle style) => style switch
     {
         CaptionStyle.NaturalLanguage =>
-            "Describe this image in 2 concise factual sentences for FLUX LoRA training. Cover art style, subject appearance, clothing, pose, lighting, camera framing, and background. Output only the description with no preamble.",
+            "Describe this image in 2 concise, literal factual sentences for FLUX LoRA training. Cover subject count, body type and physical features, hair, expression, clothing or state of dress, exact pose and action, camera framing, art style, lighting, and background. Output only the description with no preamble.",
         CaptionStyle.ConceptFocus =>
-            "Output 15 to 30 concise comma-separated visual tags describing clothing, pose, expression, camera angle, lighting, and background without naming the recurring subject/style name. Short lowercase phrases only, no sentences or preamble.",
+            "Output 15 to 30 concise comma-separated visual tags describing subject count, body build, pose, action, expression, clothing or state of dress, camera framing, lighting, and background without naming the recurring subject/style name. Short lowercase phrases only, no sentences or preamble.",
         _ =>
-            "Output 15 to 35 concise comma-separated visual tags for diffusion LoRA training. Include art style, framing, subject appearance, clothing, pose, expression, lighting, and background. Short lowercase phrases only, no full sentences, no numbering, no preamble."
+            "Output 20 to 35 concise comma-separated booru-style visual tags for diffusion LoRA training. Explicitly tag subject count, body type, physical anatomy and proportions, hair, expression, clothing or state of dress, exact pose and action, camera framing, art style, lighting, and background. Short lowercase phrases only, no full sentences, no numbering, no preamble."
     };
 
     /// <summary>Detects common VLM alignment/safety refusal responses so they are never written into training .txt files.</summary>
@@ -309,7 +316,8 @@ public static class AutoCaptioner
         IProgress<(int Done, int Total, string CurrentFile)>? progress = null,
         CancellationToken ct = default,
         HttpMessageHandler? httpHandler = null,
-        Func<string, int, (byte[] Bytes, MediaFormat Format)?>? imagePreprocessor = null)
+        Func<string, int, (byte[] Bytes, MediaFormat Format)?>? imagePreprocessor = null,
+        Func<string, ulong?>? perceptualHashProvider = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(options.DatasetDirectory) || !Directory.Exists(options.DatasetDirectory))
@@ -332,15 +340,32 @@ public static class AutoCaptioner
         var preprocessor = imagePreprocessor ?? DefaultImagePreprocessor;
 
         // Always scan on a thread-pool thread so callers (like WPF UI) never freeze on 10k+ file folders.
+        var scanOptions = new DatasetScanOptions
+        {
+            ComputeContentHashes = effectiveOptions.SkipDuplicates,
+            ComputePerceptualHashes = effectiveOptions.SkipNearDuplicates,
+            UsePersistentIndex = effectiveOptions.UsePersistentIndex
+        };
+
         var report = await Task.Run(() => DatasetScanner.Scan(
             effectiveOptions.DatasetDirectory,
-            new DatasetScanOptions { ComputeContentHashes = false },
-            ct: ct), ct).ConfigureAwait(false);
+            scanOptions,
+            ct: ct,
+            perceptualHashProvider: perceptualHashProvider), ct).ConfigureAwait(false);
 
-        var targets = report.Entries
-            .Where(e => e.Kind == MediaKind.StaticImage)
-            .OrderBy(e => e.RelativePath, StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        int skippedDuplicates = 0;
+        var targets = new List<MediaEntry>(report.Entries.Count);
+        foreach (MediaEntry entry in report.Entries.Where(e => e.Kind == MediaKind.StaticImage).OrderBy(e => e.RelativePath, StringComparer.OrdinalIgnoreCase))
+        {
+            bool isExactDupe = effectiveOptions.SkipDuplicates && entry.Flags.HasFlag(ExclusionFlags.DuplicateHash);
+            bool isNearDupe = effectiveOptions.SkipNearDuplicates && entry.Flags.HasFlag(ExclusionFlags.NearDuplicate);
+            if (isExactDupe || isNearDupe)
+            {
+                skippedDuplicates++;
+                continue;
+            }
+            targets.Add(entry);
+        }
 
         if (effectiveOptions.MaxImages > 0 && targets.Count > effectiveOptions.MaxImages)
         {
@@ -475,6 +500,8 @@ public static class AutoCaptioner
             TotalImages = total,
             CaptionedCount = captioned,
             SkippedExistingCount = skipped,
+            SkippedDuplicateCount = skippedDuplicates,
+            IndexCacheHits = report.IndexCacheHits,
             RefusedCount = refused,
             FailedCount = failed,
             MetadataJsonlSynced = syncedJsonl,
@@ -499,10 +526,12 @@ public static class AutoCaptioner
         string prompt,
         byte[] imageBytes,
         MediaFormat format,
-        int ollamaNumCtx = 2048)
+        int ollamaNumCtx = 2048,
+        string? systemPrompt = null)
     {
         string baseUrl = endpointUrl.Trim().TrimEnd('/');
         string b64 = Convert.ToBase64String(imageBytes);
+        string sys = string.IsNullOrWhiteSpace(systemPrompt) ? DefaultSystemPrompt : systemPrompt.Trim();
 
         if (IsOpenAiCompatibleEndpoint(baseUrl))
         {
@@ -527,6 +556,11 @@ public static class AutoCaptioner
                 {
                     new
                     {
+                        role = "system",
+                        content = sys
+                    },
+                    new
+                    {
                         role = "user",
                         content = new object[]
                         {
@@ -544,11 +578,12 @@ public static class AutoCaptioner
                 ? baseUrl
                 : $"{baseUrl}/api/generate";
 
-            // Set think=false and bounded num_ctx (2048 vs 262144 default) so llama.cpp/mtmd never OOMs on CPU.
+            // Set think=false, per-request system override (suppresses persona Modelfiles), and bounded num_ctx (2048 vs 262144 default).
             int safeCtx = Math.Clamp(ollamaNumCtx, 512, 16384);
             var payload = new
             {
                 model = modelName,
+                system = sys,
                 prompt,
                 images = new[] { b64 },
                 stream = false,

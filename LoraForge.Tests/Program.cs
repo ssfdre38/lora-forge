@@ -42,6 +42,8 @@ public static class TestRunner
             Test("PerceptualDHashNearDuplicateKeepsHigherRes", () => TestPerceptualNearDuplicates(tempRoot));
             Test("AutoCaptionerModelDiscoveryAndFailFast404", () => TestAutoCaptionerDiscoveryAndFailFastAsync(tempRoot).GetAwaiter().GetResult());
             Test("AutoCaptionerRefusalGuardStylesAndJsonlSync", () => TestAutoCaptionerRefusalStylesAndSyncAsync(tempRoot).GetAwaiter().GetResult());
+            Test("PersistentIndexCacheHitsAndIncrementalUpdates", () => TestPersistentIndexCache(tempRoot));
+            Test("AutoCaptionerSkipsExactAndNearDuplicates", () => TestAutoCaptionerSkipsDuplicatesAsync(tempRoot).GetAwaiter().GetResult());
         }
         finally
         {
@@ -459,10 +461,16 @@ public static class TestRunner
 
     private static async Task TestAutoCaptionerDiscoveryAndFailFastAsync(string root)
     {
-        // 1. Verify Ollama vision payload disables thinking mode (`think: false`) and caps `num_ctx`.
+        // 1. Verify Ollama vision payload disables thinking mode (`think: false`), overrides system prompt, and caps `num_ctx`.
         var (_, ollamaBody) = AutoCaptioner.BuildVisionRequest("http://127.0.0.1:11434", "gemma4:e2b", "tags", [1, 2, 3], MediaFormat.Png, ollamaNumCtx: 2048);
         Assert(ollamaBody.Contains("\"think\":false"), $"Expected think:false in Ollama payload: {ollamaBody}");
         Assert(ollamaBody.Contains("\"num_ctx\":2048"), $"Expected num_ctx:2048 in Ollama payload: {ollamaBody}");
+        Assert(ollamaBody.Contains("\"system\":\""), $"Expected per-request system override in Ollama payload: {ollamaBody}");
+
+        var (_, openaiBody) = AutoCaptioner.BuildVisionRequest("http://127.0.0.1:8080/v1", "joycaption", "tags", [1, 2, 3], MediaFormat.Jpeg);
+        Assert(openaiBody.Contains("\"role\":\"system\""), $"Expected system message in OpenAI payload: {openaiBody}");
+        Assert(AutoCaptioner.GetPresetPrompt(CaptionStyle.BooruTags).Contains("body type", StringComparison.OrdinalIgnoreCase),
+            "Expected BooruTags preset to explicitly request body/pose details");
 
         // 2. Verify Ollama /api/tags model discovery prioritizes vision/multimodal models.
         var tagsHandler = new MockVisionHandler(req =>
@@ -849,6 +857,143 @@ public static class TestRunner
         Assert(highResMaster.IsCleanCuratedCandidate, "Higher-res master must remain clean primary");
         Assert(lowResCopy.Flags.HasFlag(ExclusionFlags.NearDuplicate), "Lower-res copy must be flagged NearDuplicate");
         Assert(lowResCopy.NearDuplicateOf == "z_highres_master.bmp", $"Unexpected NearDuplicateOf: {lowResCopy.NearDuplicateOf}");
+    }
+
+    private static void TestPersistentIndexCache(string root)
+    {
+        string ds = Path.Combine(root, "indexed_ds");
+        Directory.CreateDirectory(ds);
+
+        File.WriteAllBytes(Path.Combine(ds, "01_master.png"), MakeFakePng(512, 512, 41));
+        File.WriteAllBytes(Path.Combine(ds, "02_exact_dup.png"), MakeFakePng(512, 512, 41));
+        WriteGradientBmp(Path.Combine(ds, "03_near_low.bmp"), 400, 400, invert: false);
+        WriteGradientBmp(Path.Combine(ds, "04_near_high.bmp"), 800, 800, invert: false);
+
+        var scanOpts = new DatasetScanOptions
+        {
+            TargetResolution = 512,
+            MinShortSide = 384,
+            ComputeContentHashes = true,
+            ComputePerceptualHashes = true,
+            UsePersistentIndex = true
+        };
+
+        var r1 = DatasetScanner.Scan(ds, scanOpts);
+        Assert(r1.IndexCacheMisses == 4 && r1.IndexCacheHits == 0,
+            $"Expected 0 hits / 4 misses on initial scan, got {r1.IndexCacheHits}/{r1.IndexCacheMisses}");
+        Assert(!string.IsNullOrEmpty(r1.IndexFilePath) && File.Exists(r1.IndexFilePath), "Expected .loraforge-index.json written");
+        Assert(r1.DuplicateCount == 1 && r1.NearDuplicateCount == 1, $"Unexpected dupe counts: {r1.DuplicateCount}/{r1.NearDuplicateCount}");
+
+        var dupEntry = r1.Entries.Single(e => e.RelativePath == "02_exact_dup.png");
+        Assert(dupEntry.DuplicateOf == "01_master.png", $"Expected DuplicateOf=01_master.png, got '{dupEntry.DuplicateOf}'");
+
+        // Second scan: must hit 4/4 from index, ignore .loraforge-index.json itself, and preserve duplicate groups.
+        var r2 = DatasetScanner.Scan(ds, scanOpts);
+        Assert(r2.TotalFiles == 4, $"Expected .loraforge-index.json to be excluded from TotalFiles, got {r2.TotalFiles}");
+        Assert(r2.IndexCacheHits == 4 && r2.IndexCacheMisses == 0,
+            $"Expected 4 hits / 0 misses on warm re-scan, got {r2.IndexCacheHits}/{r2.IndexCacheMisses}");
+        Assert(r2.DuplicateCount == 1 && r2.NearDuplicateCount == 1, "Expected duplicates preserved from cached index");
+
+        // Verify custom perceptual provider also avoids re-hashing unchanged files once cached.
+        string customDs = Path.Combine(root, "indexed_custom_ds");
+        Directory.CreateDirectory(customDs);
+        WriteGradientBmp(Path.Combine(customDs, "a.bmp"), 400, 400, invert: false);
+        WriteGradientBmp(Path.Combine(customDs, "b.bmp"), 800, 800, invert: false);
+        int customCalls = 0;
+        ulong? CountingProvider(string p)
+        {
+            Interlocked.Increment(ref customCalls);
+            return PerceptualHasher.TryComputeDHash64(p);
+        }
+        var c1 = DatasetScanner.Scan(customDs, scanOpts, perceptualHashProvider: CountingProvider);
+        Assert(customCalls == 2 && c1.IndexCacheMisses == 2, $"Expected 2 initial custom hash calls, got {customCalls}");
+        var c2 = DatasetScanner.Scan(customDs, scanOpts, perceptualHashProvider: CountingProvider);
+        Assert(customCalls == 2 && c2.IndexCacheHits == 2 && c2.IndexCacheMisses == 0,
+            $"Expected 0 extra hash calls on cached re-scan, got calls={customCalls}, hits={c2.IndexCacheHits}");
+
+        // Dynamic threshold evaluation must still recompute LowResCount from cached dimensions.
+        var rStrict = DatasetScanner.Scan(ds, scanOpts with { MinShortSide = 450 });
+        Assert(rStrict.IndexCacheHits == 4 && rStrict.LowResCount == 1,
+            $"Expected 4 cache hits and dynamic LowResCount=1, got hits={rStrict.IndexCacheHits}, lowRes={rStrict.LowResCount}");
+
+        // Adding 1 new file only hashes that 1 new file.
+        File.WriteAllBytes(Path.Combine(ds, "05_brand_new.png"), MakeFakePng(600, 600, 77));
+        var r3 = DatasetScanner.Scan(ds, scanOpts);
+        Assert(r3.IndexCacheHits == 4 && r3.IndexCacheMisses == 1,
+            $"Expected 4 cached hits / 1 new miss, got {r3.IndexCacheHits}/{r3.IndexCacheMisses}");
+
+        // Verify .loraforge-index.json persists grouped duplicate records.
+        var (doc, exists) = DatasetIndexStore.TryLoad(ds);
+        Assert(exists && doc.Entries.Count == 5 && doc.DuplicateGroups.Count == 2,
+            $"Expected 5 indexed entries and 2 duplicate groups, got entries={doc.Entries.Count}, groups={doc.DuplicateGroups.Count}");
+    }
+
+    private static async Task TestAutoCaptionerSkipsDuplicatesAsync(string root)
+    {
+        string ds = Path.Combine(root, "autocap_dedupe_ds");
+        Directory.CreateDirectory(ds);
+
+        File.WriteAllBytes(Path.Combine(ds, "a_primary.png"), MakeFakePng(512, 512, 55));
+        File.WriteAllBytes(Path.Combine(ds, "b_exact_clone.png"), MakeFakePng(512, 512, 55));
+        WriteGradientBmp(Path.Combine(ds, "c_near_lowres.bmp"), 400, 400, invert: false);
+        WriteGradientBmp(Path.Combine(ds, "d_near_master.bmp"), 800, 800, invert: false);
+
+        int visionCalls = 0;
+        var handler = new MockVisionHandler(_ =>
+        {
+            Interlocked.Increment(ref visionCalls);
+            return """{"response":"clean studio shot, dramatic rim light"}""";
+        });
+
+        // Pre-warm index once, then run AutoCaptioner with both SkipDuplicates & SkipNearDuplicates enabled.
+        DatasetScanner.Scan(ds, new DatasetScanOptions
+        {
+            ComputeContentHashes = true,
+            ComputePerceptualHashes = true,
+            UsePersistentIndex = true
+        });
+
+        var summary = await AutoCaptioner.CaptionDirectoryAsync(new AutoCaptionOptions
+        {
+            DatasetDirectory = ds,
+            EndpointUrl = "http://127.0.0.1:11434",
+            ModelName = "llava:latest",
+            TriggerWord = "dedupe_tok",
+            SkipDuplicates = true,
+            SkipNearDuplicates = true,
+            UsePersistentIndex = true
+        }, httpHandler: handler);
+
+        Assert(visionCalls == 2, $"Expected only 2 VLM calls (2 masters), got {visionCalls}");
+        Assert(summary.TotalImages == 2, $"Expected 2 unique targets, got {summary.TotalImages}");
+        Assert(summary.CaptionedCount == 2, $"Expected 2 captioned, got {summary.CaptionedCount}");
+        Assert(summary.SkippedDuplicateCount == 2, $"Expected 2 skipped duplicates (1 exact + 1 near), got {summary.SkippedDuplicateCount}");
+        Assert(summary.IndexCacheHits == 4, $"Expected 4 warm index cache hits during AutoCaption scan, got {summary.IndexCacheHits}");
+
+        Assert(File.Exists(Path.Combine(ds, "a_primary.txt")), "Expected caption for exact primary");
+        Assert(!File.Exists(Path.Combine(ds, "b_exact_clone.txt")), "Must NOT write caption for exact duplicate clone");
+        Assert(File.Exists(Path.Combine(ds, "d_near_master.txt")), "Expected caption for higher-res near-dupe master");
+        Assert(!File.Exists(Path.Combine(ds, "c_near_lowres.txt")), "Must NOT write caption for lower-res near-duplicate");
+
+        // Verify opt-out (--include-dupes) still captions all images if explicitly requested.
+        int optOutCalls = 0;
+        var optOutHandler = new MockVisionHandler(_ =>
+        {
+            Interlocked.Increment(ref optOutCalls);
+            return """{"response":"portrait shot"}""";
+        });
+
+        var optOutSummary = await AutoCaptioner.CaptionDirectoryAsync(new AutoCaptionOptions
+        {
+            DatasetDirectory = ds,
+            EndpointUrl = "http://127.0.0.1:11434",
+            ModelName = "llava:latest",
+            SkipDuplicates = false,
+            SkipNearDuplicates = false
+        }, httpHandler: optOutHandler);
+
+        Assert(optOutCalls == 2 && optOutSummary.SkippedDuplicateCount == 0 && optOutSummary.SkippedExistingCount == 2,
+            $"Opt-out expected 2 new calls + 2 existing + 0 dupe skips, got calls={optOutCalls}, dupes={optOutSummary.SkippedDuplicateCount}, existing={optOutSummary.SkippedExistingCount}");
     }
 
     private static void WriteGradientBmp(string path, int w, int h, bool invert)
