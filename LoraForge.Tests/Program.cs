@@ -41,6 +41,7 @@ public static class TestRunner
             Test("SafeTensorsPeftToHavenBinaryConverter", () => TestSafeTensorsConverter(tempRoot));
             Test("PerceptualDHashNearDuplicateKeepsHigherRes", () => TestPerceptualNearDuplicates(tempRoot));
             Test("AutoCaptionerModelDiscoveryAndFailFast404", () => TestAutoCaptionerDiscoveryAndFailFastAsync(tempRoot).GetAwaiter().GetResult());
+            Test("AutoCaptionerRefusalGuardStylesAndJsonlSync", () => TestAutoCaptionerRefusalStylesAndSyncAsync(tempRoot).GetAwaiter().GetResult());
         }
         finally
         {
@@ -539,6 +540,74 @@ public static class TestRunner
         Assert(!string.IsNullOrWhiteSpace(oomSummary.AbortedReason) && oomSummary.AbortedReason.Contains("out of memory"),
             $"Expected OOM abort reason, got: {oomSummary.AbortedReason}");
         Assert(oomCalls == 1, $"Expected fail-fast after 1 OOM call, got {oomCalls}");
+    }
+
+    private static async Task TestAutoCaptionerRefusalStylesAndSyncAsync(string root)
+    {
+        // 1. Verify bulleted LLaVA prose + preamble + Note cleanup in BooruTags mode.
+        string rawBullets = "Sure, here are the tags:\n- anime style\n- dramatic lighting\n1. blue eyes.\n2) neon city\nNote: let me know if you need more.";
+        string normTags = AutoCaptioner.NormalizeCaption(rawBullets, "my_trig", CaptionStyle.BooruTags, maxTagCount: 40);
+        Assert(normTags == "my_trig, anime style, dramatic lighting, blue eyes, neon city", $"Bullet normalization mismatch: '{normTags}'");
+
+        // 2. Verify NaturalLanguage (FLUX) mode preserves sentences cleanly.
+        string rawProse = "The image shows a knight standing under rain-soaked neon signs. Soft cyan rim light catches the wet armor.";
+        string normProse = AutoCaptioner.NormalizeCaption(rawProse, "my_trig", CaptionStyle.NaturalLanguage);
+        Assert(normProse == "my_trig, a knight standing under rain-soaked neon signs. Soft cyan rim light catches the wet armor.",
+            $"Natural language normalization mismatch: '{normProse}'");
+
+        // 3. Verify refusal detection rejects poisoning .txt while valid images write & sync metadata.jsonl.
+        string ds = Path.Combine(root, "refusal_sync_ds");
+        Directory.CreateDirectory(ds);
+        File.WriteAllBytes(Path.Combine(ds, "01_ok.png"), MakeFakePng(512, 512, 11));
+        File.WriteAllBytes(Path.Combine(ds, "02_refused.png"), MakeFakePng(512, 512, 12));
+        File.WriteAllText(Path.Combine(ds, "metadata.jsonl"),
+            "{\"file_name\":\"01_ok.png\",\"text\":\"placeholder\"}\n{\"file_name\":\"02_refused.png\",\"text\":\"placeholder\"}\n");
+
+        int idx = 0;
+        var mixedHandler = new MockVisionHandler(_ =>
+        {
+            int cur = Interlocked.Increment(ref idx);
+            return cur == 1
+                ? """{"response":"- crisp ink lines\n- cel shading"}"""
+                : """{"response":"I'm sorry, I cannot describe this image because it violates my usage policies."}""";
+        });
+
+        var summary = await AutoCaptioner.CaptionDirectoryAsync(new AutoCaptionOptions
+        {
+            DatasetDirectory = ds,
+            EndpointUrl = "http://127.0.0.1:11434",
+            ModelName = "llava:latest",
+            TriggerWord = "my_trig",
+            MaxConcurrency = 1,
+            RejectRefusals = true,
+            SyncMetadataJsonl = true
+        }, httpHandler: mixedHandler);
+
+        Assert(summary.CaptionedCount == 1, $"Expected 1 captioned, got {summary.CaptionedCount}");
+        Assert(summary.RefusedCount == 1, $"Expected 1 refused, got {summary.RefusedCount}");
+        Assert(summary.FailedCount == 0, $"Expected 0 failed, got {summary.FailedCount}");
+        Assert(summary.MetadataJsonlSynced, "Expected metadata.jsonl to be synced");
+        Assert(File.Exists(Path.Combine(ds, "01_ok.txt")), "Expected 01_ok.txt written");
+        Assert(!File.Exists(Path.Combine(ds, "02_refused.txt")), "Refused caption must NOT be written to 02_refused.txt");
+
+        string jsonl = File.ReadAllText(Path.Combine(ds, "metadata.jsonl"));
+        Assert(jsonl.Contains("my_trig, crisp ink lines, cel shading"), $"metadata.jsonl did not sync: {jsonl}");
+
+        // 4. Verify non-destructive TestSingleImageAsync does NOT write a .txt file.
+        string singleImg = Path.Combine(root, "preview_only.png");
+        File.WriteAllBytes(singleImg, MakeFakePng(512, 512, 99));
+        var singleHandler = new MockVisionHandler(_ => """{"response":"Tags: dramatic spotlight, painterly brushwork"}""");
+        var testRes = await AutoCaptioner.TestSingleImageAsync(singleImg, new AutoCaptionOptions
+        {
+            DatasetDirectory = root,
+            EndpointUrl = "http://127.0.0.1:11434",
+            ModelName = "llava:latest",
+            TriggerWord = "my_trig"
+        }, httpHandler: singleHandler);
+
+        Assert(!testRes.WasRefusal, "Expected non-refusal single test");
+        Assert(testRes.NormalizedCaption == "my_trig, dramatic spotlight, painterly brushwork", $"Single test mismatch: {testRes.NormalizedCaption}");
+        Assert(!File.Exists(Path.ChangeExtension(singleImg, ".txt")), "TestSingleImageAsync must be non-destructive");
     }
 
     private static void TestSafeTensorsPeftWarning(string root)

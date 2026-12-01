@@ -324,6 +324,14 @@ public sealed record SafeTensorsConversionSummary
     public long OutputFileBytes { get; init; }
 }
 
+/// <summary>Caption formatting style guiding prompt presets and output normalization.</summary>
+public enum CaptionStyle
+{
+    BooruTags,
+    NaturalLanguage,
+    ConceptFocus
+}
+
 /// <summary>Configuration for local/remote vision-model batch auto-captioning (Ollama or OpenAI-compatible VLM).</summary>
 public sealed record AutoCaptionOptions
 {
@@ -333,8 +341,12 @@ public sealed record AutoCaptionOptions
     public string ModelName { get; init; } = "auto";
     public string? ApiKey { get; init; }
     public string TriggerWord { get; init; } = "";
-    public string Prompt { get; init; } = "Describe this image concisely as comma-separated visual tags for diffusion LoRA training. Focus on subject, clothing, pose, lighting, camera angle, and art style. Output only tags without preamble.";
+    public CaptionStyle Style { get; init; } = CaptionStyle.BooruTags;
+    public string Prompt { get; init; } = AutoCaptioner.GetPresetPrompt(CaptionStyle.BooruTags);
     public bool OverwriteExisting { get; init; } = false;
+    public bool RejectRefusals { get; init; } = true;
+    public bool SyncMetadataJsonl { get; init; } = true;
+    public int MaxTagCount { get; init; } = 40;
     public int MaxConcurrency { get; init; } = 1;
     public int TimeoutSeconds { get; init; } = 120;
     public int MaxImages { get; init; } = 0;
@@ -351,7 +363,20 @@ public sealed record AutoCaptionSummary
     public int TotalImages { get; init; }
     public int CaptionedCount { get; init; }
     public int SkippedExistingCount { get; init; }
+    public int RefusedCount { get; init; }
     public int FailedCount { get; init; }
+    public bool MetadataJsonlSynced { get; init; }
     public string? AbortedReason { get; init; }
     public IReadOnlyList<string> Errors { get; init; } = Array.Empty<string>();
+}
+
+/// <summary>Single-image non-destructive caption test result.</summary>
+public sealed record SingleCaptionTestResult
+{
+    public required string ImagePath { get; init; }
+    public required string ResolvedModelName { get; init; }
+    public required string RawOutput { get; init; }
+    public required string NormalizedCaption { get; init; }
+    public bool WasRefusal { get; init; }
+    public long ElapsedMilliseconds { get; init; }
 }

@@ -173,9 +173,17 @@ public static class Program
 
         if (args.Length < 1)
         {
-            Console.Error.WriteLine("Usage: lora-forge caption <dataset_dir> [--endpoint http://127.0.0.1:11434] [--model auto|<name>] [--trigger word] [--api-key KEY] [--concurrency 1] [--max 0] [--overwrite] [--list-models]");
+            Console.Error.WriteLine("Usage: lora-forge caption <dataset_dir> [--endpoint http://127.0.0.1:11434] [--model auto|<name>] [--style booru|natural|concept] [--prompt \"...\"] [--trigger word] [--concurrency 1] [--max 0] [--max-edge 512] [--overwrite] [--allow-refusals] [--list-models]");
             return 2;
         }
+
+        CaptionStyle style = GetStringArg(args, "--style", "booru").ToLowerInvariant() switch
+        {
+            "natural" or "flux" or "prose" => CaptionStyle.NaturalLanguage,
+            "concept" or "style" => CaptionStyle.ConceptFocus,
+            _ => CaptionStyle.BooruTags
+        };
+        string customPrompt = GetStringArg(args, "--prompt", "");
 
         var opts = new AutoCaptionOptions
         {
@@ -184,15 +192,18 @@ public static class Program
             ModelName = GetStringArg(args, "--model", "auto"),
             ApiKey = GetStringArg(args, "--api-key", ""),
             TriggerWord = GetStringArg(args, "--trigger", ""),
+            Style = style,
+            Prompt = string.IsNullOrWhiteSpace(customPrompt) ? AutoCaptioner.GetPresetPrompt(style) : customPrompt,
             MaxConcurrency = GetIntArg(args, "--concurrency", 1),
             MaxImages = GetIntArg(args, "--max", 0),
             MaxVisionEdge = GetIntArg(args, "--max-edge", 512),
             OllamaNumCtx = GetIntArg(args, "--num-ctx", 2048),
-            OverwriteExisting = HasFlag(args, "--overwrite")
+            OverwriteExisting = HasFlag(args, "--overwrite"),
+            RejectRefusals = !HasFlag(args, "--allow-refusals")
         };
 
         Console.WriteLine($"LoRA Forge Batch Auto-Captioner: {Path.GetFullPath(opts.DatasetDirectory)}");
-        Console.WriteLine($"  Endpoint / Model    : {opts.EndpointUrl} ({opts.ModelName})");
+        Console.WriteLine($"  Endpoint / Model    : {opts.EndpointUrl} ({opts.ModelName}) | Style: {opts.Style}");
 
         var progress = new Progress<(int Done, int Total, string File)>(p =>
         {
@@ -211,7 +222,7 @@ public static class Program
         {
             Console.Error.WriteLine($"  [STOPPED EARLY] {summary.AbortedReason}");
         }
-        Console.WriteLine($"Captioning complete: {summary.CaptionedCount:N0} written, {summary.SkippedExistingCount:N0} skipped, {summary.FailedCount:N0} failed.");
+        Console.WriteLine($"Captioning complete: {summary.CaptionedCount:N0} written, {summary.SkippedExistingCount:N0} skipped, {summary.RefusedCount:N0} refused, {summary.FailedCount:N0} failed | JSONL sync: {(summary.MetadataJsonlSynced ? "Yes" : "N/A")}");
         foreach (string err in summary.Errors.Take(10))
         {
             Console.Error.WriteLine($"  [err] {err}");

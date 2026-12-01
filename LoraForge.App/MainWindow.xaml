@@ -541,12 +541,19 @@
 
                                     <UniformGrid Columns="3" Margin="0,0,0,8">
                                         <StackPanel Margin="0,0,8,0">
-                                            <TextBlock Text="Concurrency" Foreground="#94A3B8" FontSize="11"/>
-                                            <TextBox x:Name="CapConcurrencyBox" Text="1" ToolTip="Keep 1 on CPU-only Ollama; raise to 2-4 on multi-GPU or cloud APIs"/>
+                                            <TextBlock Text="Caption Style Preset" Foreground="#94A3B8" FontSize="11"/>
+                                            <ComboBox x:Name="CapStyleBox" SelectedIndex="0" SelectionChanged="CapStyle_Changed">
+                                                <ComboBoxItem Content="Booru Tags (SD1.5/SDXL/Pony)"/>
+                                                <ComboBoxItem Content="Natural Language (FLUX.1)"/>
+                                                <ComboBoxItem Content="Concept / Style Focus"/>
+                                            </ComboBox>
                                         </StackPanel>
                                         <StackPanel Margin="0,0,8,0">
-                                            <TextBlock Text="Max Images (0=all)" Foreground="#94A3B8" FontSize="11"/>
-                                            <TextBox x:Name="CapMaxBox" Text="0" ToolTip="Set e.g. 5 or 10 to test prompt/model quality before running all images"/>
+                                            <TextBlock Text="Concurrency / Max" Foreground="#94A3B8" FontSize="11"/>
+                                            <UniformGrid Columns="2">
+                                                <TextBox x:Name="CapConcurrencyBox" Text="1" Margin="0,0,4,0" ToolTip="Keep 1 on CPU-only Ollama; raise to 2-4 on multi-GPU or cloud APIs"/>
+                                                <TextBox x:Name="CapMaxBox" Text="0" ToolTip="Max images (0 = all); set e.g. 5 to test"/>
+                                            </UniformGrid>
                                         </StackPanel>
                                         <StackPanel>
                                             <TextBlock Text="API Key (optional)" Foreground="#94A3B8" FontSize="11"/>
@@ -554,9 +561,16 @@
                                         </StackPanel>
                                     </UniformGrid>
 
-                                    <CheckBox x:Name="CapOverwriteCheck" Content="Overwrite existing non-empty .txt captions" IsChecked="False"/>
+                                    <TextBlock Text="Caption Prompt (editable — saved in project profile)" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,3"/>
+                                    <TextBox x:Name="CapPromptBox" TextWrapping="Wrap" Height="54" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" FontSize="11.5" Margin="0,0,0,6"/>
 
-                                    <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                                    <StackPanel Orientation="Horizontal">
+                                        <CheckBox x:Name="CapOverwriteCheck" Content="Overwrite existing .txt" IsChecked="False" Margin="0,2,14,2"/>
+                                        <CheckBox x:Name="CapRejectRefusalsCheck" Content="Reject VLM refusals" IsChecked="True" Margin="0,2,0,2" ToolTip="Never write 'I cannot describe this image...' into training .txt files"/>
+                                    </StackPanel>
+
+                                    <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                        <Button x:Name="TestCaptionBtn" Content="Test 1 Image" Style="{StaticResource SecondaryBtn}" Margin="0,0,8,0" Click="TestSingleCaption_Click" ToolTip="Run 1 non-destructive sample caption to preview output &amp; speed"/>
                                         <Button x:Name="RunAutoCaptionBtn" Content="Run Auto-Caption" Style="{StaticResource PrimaryBtn}" Margin="0,0,8,0" Click="RunAutoCaption_Click"/>
                                         <Button x:Name="CapCancelBtn" Content="Cancel" Style="{StaticResource SecondaryBtn}" IsEnabled="False" Click="CancelActiveOp_Click"/>
                                     </StackPanel>

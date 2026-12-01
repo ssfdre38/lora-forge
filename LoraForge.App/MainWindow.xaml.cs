@@ -38,6 +38,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         AutoCaptioner.DefaultImagePreprocessor = WicPerceptualHasher.PrepareVisionJpeg;
+        CapPromptBox.Text = AutoCaptioner.GetPresetPrompt(CaptionStyle.BooruTags);
         _isLoaded = true;
         RefreshEmitPreview();
         Loaded += (_, _) => _ = AutoDetectCaptionModelsAsync(silent: true);
@@ -490,19 +491,9 @@ public partial class MainWindow : Window
         RunAutoCaptionBtn.IsEnabled = false;
         CapCancelBtn.IsEnabled = true;
 
-        var opts = new AutoCaptionOptions
-        {
-            DatasetDirectory = targetDir,
-            EndpointUrl = CapEndpointBox.Text.Trim(),
-            ModelName = CapModelBox.Text.Trim(),
-            ApiKey = CapApiKeyBox.Text.Trim(),
-            TriggerWord = PrepTriggerBox.Text.Trim(),
-            MaxConcurrency = int.TryParse(CapConcurrencyBox.Text, out int c) ? Math.Clamp(c, 1, 16) : 2,
-            MaxImages = int.TryParse(CapMaxBox.Text, out int mx) ? Math.Max(0, mx) : 0,
-            OverwriteExisting = CapOverwriteCheck.IsChecked == true
-        };
+        var opts = BuildAutoCaptionOptions(targetDir);
 
-        PrepLogBox.Text = $"[AUTO-CAPTION STARTED]\nDirectory : {targetDir}\nEndpoint  : {opts.EndpointUrl} ({opts.ModelName}) | Vision MaxEdge={opts.MaxVisionEdge}px, num_ctx={opts.OllamaNumCtx}\nScanning images...\n";
+        PrepLogBox.Text = $"[AUTO-CAPTION STARTED]\nDirectory : {targetDir}\nEndpoint  : {opts.EndpointUrl} ({opts.ModelName}) | Style={opts.Style} | MaxEdge={opts.MaxVisionEdge}px, num_ctx={opts.OllamaNumCtx}\nScanning images...\n";
         int loggedLive = 0;
         var progress = new Progress<(int Done, int Total, string File)>(p =>
         {
@@ -523,16 +514,18 @@ public partial class MainWindow : Window
             var sb = new StringBuilder(PrepLogBox.Text);
             if (!string.IsNullOrWhiteSpace(summary.ResolvedModelName))
             {
-                sb.AppendLine($"Resolved Model: {summary.ResolvedModelName}");
+                sb.AppendLine($"Resolved Model : {summary.ResolvedModelName}");
             }
             if (!string.IsNullOrWhiteSpace(summary.AbortedReason))
             {
                 sb.AppendLine($"[STOPPED EARLY] {summary.AbortedReason}");
             }
-            sb.AppendLine($"Total Images : {summary.TotalImages:N0}");
-            sb.AppendLine($"Captioned    : {summary.CaptionedCount:N0}");
-            sb.AppendLine($"Skipped      : {summary.SkippedExistingCount:N0}");
-            sb.AppendLine($"Failed       : {summary.FailedCount:N0}");
+            sb.AppendLine($"Total Images   : {summary.TotalImages:N0}");
+            sb.AppendLine($"Captioned      : {summary.CaptionedCount:N0}");
+            sb.AppendLine($"Skipped        : {summary.SkippedExistingCount:N0}");
+            sb.AppendLine($"Refused (safe) : {summary.RefusedCount:N0}");
+            sb.AppendLine($"Failed         : {summary.FailedCount:N0}");
+            sb.AppendLine($"JSONL Synced   : {(summary.MetadataJsonlSynced ? "Yes" : "N/A")}");
             foreach (string err in summary.Errors.Take(15))
             {
                 sb.AppendLine($"  ERR: {err}");
@@ -540,7 +533,7 @@ public partial class MainWindow : Window
             PrepLogBox.Text = sb.ToString();
             StatusText.Text = !string.IsNullOrWhiteSpace(summary.AbortedReason)
                 ? $"Auto-caption stopped early: {summary.AbortedReason}"
-                : $"Auto-caption complete: {summary.CaptionedCount:N0} written, {summary.SkippedExistingCount:N0} skipped, {summary.FailedCount:N0} failed.";
+                : $"Auto-caption complete: {summary.CaptionedCount:N0} written, {summary.RefusedCount:N0} refused, {summary.FailedCount:N0} failed.";
         }
         catch (OperationCanceledException)
         {
@@ -554,6 +547,120 @@ public partial class MainWindow : Window
         }
         finally
         {
+            RunAutoCaptionBtn.IsEnabled = true;
+            TestCaptionBtn.IsEnabled = true;
+            CapCancelBtn.IsEnabled = false;
+        }
+    }
+
+    private CaptionStyle GetSelectedCaptionStyle() => CapStyleBox.SelectedIndex switch
+    {
+        1 => CaptionStyle.NaturalLanguage,
+        2 => CaptionStyle.ConceptFocus,
+        _ => CaptionStyle.BooruTags
+    };
+
+    private AutoCaptionOptions BuildAutoCaptionOptions(string targetDir)
+    {
+        var style = GetSelectedCaptionStyle();
+        string prompt = string.IsNullOrWhiteSpace(CapPromptBox.Text)
+            ? AutoCaptioner.GetPresetPrompt(style)
+            : CapPromptBox.Text.Trim();
+
+        return new AutoCaptionOptions
+        {
+            DatasetDirectory = targetDir,
+            EndpointUrl = CapEndpointBox.Text.Trim(),
+            ModelName = CapModelBox.Text.Trim(),
+            ApiKey = CapApiKeyBox.Text.Trim(),
+            TriggerWord = PrepTriggerBox.Text.Trim(),
+            Style = style,
+            Prompt = prompt,
+            MaxConcurrency = int.TryParse(CapConcurrencyBox.Text, out int c) ? Math.Clamp(c, 1, 16) : 1,
+            MaxImages = int.TryParse(CapMaxBox.Text, out int mx) ? Math.Max(0, mx) : 0,
+            OverwriteExisting = CapOverwriteCheck.IsChecked == true,
+            RejectRefusals = CapRejectRefusalsCheck.IsChecked == true
+        };
+    }
+
+    private void CapStyle_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_isLoaded) return;
+        CapPromptBox.Text = AutoCaptioner.GetPresetPrompt(GetSelectedCaptionStyle());
+    }
+
+    private async void TestSingleCaption_Click(object sender, RoutedEventArgs e)
+    {
+        string targetDir = !string.IsNullOrWhiteSpace(CapTargetDirBox.Text)
+            ? CapTargetDirBox.Text.Trim()
+            : ScanDirBox.Text.Trim();
+
+        string? sampleImage = null;
+        if (_selectedRow is not null && _selectedRow.Kind == MediaKind.StaticImage && File.Exists(_selectedRow.FullPath))
+        {
+            sampleImage = _selectedRow.FullPath;
+        }
+        else if (!string.IsNullOrWhiteSpace(targetDir) && Directory.Exists(targetDir))
+        {
+            sampleImage = await Task.Run(() => Directory.EnumerateFiles(targetDir, "*", SearchOption.AllDirectories)
+                .FirstOrDefault(f => ImageHeaderParser.ParseFile(f).Kind == MediaKind.StaticImage));
+        }
+
+        if (string.IsNullOrEmpty(sampleImage))
+        {
+            var dlg = new OpenFileDialog { Filter = "Images (*.png;*.jpg;*.jpeg;*.webp;*.bmp)|*.png;*.jpg;*.jpeg;*.webp;*.bmp" };
+            if (dlg.ShowDialog() == true) sampleImage = dlg.FileName;
+        }
+        if (string.IsNullOrEmpty(sampleImage)) return;
+
+        _activeCts?.Cancel();
+        _activeCts = new CancellationTokenSource();
+        var ct = _activeCts.Token;
+
+        TestCaptionBtn.IsEnabled = false;
+        RunAutoCaptionBtn.IsEnabled = false;
+        CapCancelBtn.IsEnabled = true;
+
+        var opts = BuildAutoCaptionOptions(Path.GetDirectoryName(sampleImage) ?? ".");
+        PrepLogBox.Text = $"[SINGLE-IMAGE CAPTION TEST (non-destructive)]\nImage    : {sampleImage}\nEndpoint : {opts.EndpointUrl} ({opts.ModelName}) | Style={opts.Style}\nRunning...\n";
+        StatusText.Text = $"Testing caption on {Path.GetFileName(sampleImage)}...";
+
+        try
+        {
+            var res = await Task.Run(
+                () => AutoCaptioner.TestSingleImageAsync(sampleImage, opts, ct, imagePreprocessor: WicPerceptualHasher.PrepareVisionJpeg),
+                ct);
+
+            PrepLogBox.Text = $"""
+                [SINGLE-IMAGE CAPTION TEST COMPLETE]
+                Image        : {res.ImagePath}
+                Model        : {res.ResolvedModelName}
+                Latency      : {res.ElapsedMilliseconds / 1000.0:0.00}s
+                Refusal Flag : {(res.WasRefusal ? "YES (would be rejected)" : "No")}
+
+                --- NORMALIZED CAPTION (what gets written to .txt) ---
+                {(string.IsNullOrEmpty(res.NormalizedCaption) ? "(rejected / empty)" : res.NormalizedCaption)}
+
+                --- RAW MODEL OUTPUT ---
+                {res.RawOutput}
+                """;
+            StatusText.Text = res.WasRefusal
+                ? $"Test image was REFUSED by {res.ResolvedModelName} ({res.ElapsedMilliseconds / 1000.0:0.0}s) — try another model or prompt."
+                : $"Test caption succeeded on {res.ResolvedModelName} in {res.ElapsedMilliseconds / 1000.0:0.00}s.";
+        }
+        catch (OperationCanceledException)
+        {
+            PrepLogBox.AppendText("\n[Cancelled]");
+            StatusText.Text = "Single-image caption test cancelled.";
+        }
+        catch (Exception ex)
+        {
+            PrepLogBox.AppendText($"\n[Test Error] {ex.Message}");
+            StatusText.Text = $"Caption test error: {ex.Message}";
+        }
+        finally
+        {
+            TestCaptionBtn.IsEnabled = true;
             RunAutoCaptionBtn.IsEnabled = true;
             CapCancelBtn.IsEnabled = false;
         }
@@ -995,16 +1102,7 @@ public partial class MainWindow : Window
                 IncludeExtremeAspect = PrepIncludeAspect.IsChecked == true,
                 IncludeDuplicates = PrepIncludeDupes.IsChecked == true
             },
-            AutoCaption = new AutoCaptionOptions
-            {
-                DatasetDirectory = CapTargetDirBox.Text.Trim(),
-                EndpointUrl = CapEndpointBox.Text.Trim(),
-                ModelName = CapModelBox.Text.Trim(),
-                TriggerWord = PrepTriggerBox.Text.Trim(),
-                MaxConcurrency = int.TryParse(CapConcurrencyBox.Text, out int cc) ? Math.Clamp(cc, 1, 16) : 2,
-                MaxImages = int.TryParse(CapMaxBox.Text, out int mx) ? Math.Max(0, mx) : 0,
-                OverwriteExisting = CapOverwriteCheck.IsChecked == true
-            },
+            AutoCaption = BuildAutoCaptionOptions(CapTargetDirBox.Text.Trim()),
             Training = defaults with
             {
                 BaseModelId = string.IsNullOrWhiteSpace(EmitBaseModelBox.Text) ? defaults.BaseModelId : EmitBaseModelBox.Text.Trim(),
@@ -1061,9 +1159,19 @@ public partial class MainWindow : Window
             CapTargetDirBox.Text = proj.AutoCaption.DatasetDirectory;
             CapEndpointBox.Text = proj.AutoCaption.EndpointUrl;
             CapModelBox.Text = proj.AutoCaption.ModelName;
+            CapStyleBox.SelectedIndex = proj.AutoCaption.Style switch
+            {
+                CaptionStyle.NaturalLanguage => 1,
+                CaptionStyle.ConceptFocus => 2,
+                _ => 0
+            };
+            CapPromptBox.Text = string.IsNullOrWhiteSpace(proj.AutoCaption.Prompt)
+                ? AutoCaptioner.GetPresetPrompt(proj.AutoCaption.Style)
+                : proj.AutoCaption.Prompt;
             CapConcurrencyBox.Text = proj.AutoCaption.MaxConcurrency.ToString();
             CapMaxBox.Text = proj.AutoCaption.MaxImages.ToString();
             CapOverwriteCheck.IsChecked = proj.AutoCaption.OverwriteExisting;
+            CapRejectRefusalsCheck.IsChecked = proj.AutoCaption.RejectRefusals;
 
             EmitNameBox.Text = proj.Training.ProjectName;
             EmitTriggerBox.Text = proj.Training.TriggerWord;

@@ -226,7 +226,8 @@ public static class CaptionCurator
             .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
-    private static bool SyncMetadataJsonlFiles(string fullRoot, Dictionary<string, string> updatedByStem)
+    /// <summary>Synchronizes updated sidecar captions into any matching metadata.jsonl manifests in or above <paramref name="fullRoot"/>.</summary>
+    public static bool SyncMetadataJsonlFiles(string fullRoot, IReadOnlyDictionary<string, string> updatedByStem)
     {
         var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string direct = Path.Combine(fullRoot, "metadata.jsonl");

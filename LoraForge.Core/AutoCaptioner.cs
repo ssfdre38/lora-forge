@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace LoraForge.Core;
 
@@ -26,7 +28,124 @@ public static class AutoCaptioner
         "qwen3.5", "qwen2.5vl", "gemma4:e2b", "gemma4:e4b", "gemma4:26b", "gemma4:31b", "gemma4"
     ];
 
+    private static readonly string[] RefusalSnippets =
+    [
+        "i'm sorry, i cannot", "i am sorry, i cannot", "i'm sorry, but i cannot", "i'm sorry, i can't",
+        "i cannot fulfill this request", "i cannot assist with", "i can't assist with",
+        "i cannot describe this image", "i can't describe this image", "unable to describe this image",
+        "unable to generate captions", "unable to assist with", "cannot provide a description",
+        "as an ai language model", "as an ai assistant", "against my safety guidelines",
+        "violates my usage policies", "cannot generate content", "explicit or adult content"
+    ];
+
+    private static readonly string[] BoilerplatePrefixes =
+    [
+        "sure, here are the visual tags:", "sure, here are the tags:", "here are the visual tags:",
+        "here are the tags:", "here is a list of tags:", "here is the caption:", "here is a description:",
+        "visual tags:", "tags:", "caption:", "description:",
+        "the image shows ", "this image shows ", "this image depicts ", "this image features ",
+        "this is an image of ", "this is an illustration of ", "in this image, "
+    ];
+
     private sealed class FatalEndpointException(string message) : Exception(message);
+
+    /// <summary>Returns the recommended prompt preset for a given LoRA caption style.</summary>
+    public static string GetPresetPrompt(CaptionStyle style) => style switch
+    {
+        CaptionStyle.NaturalLanguage =>
+            "Describe this image in 2 concise factual sentences for FLUX LoRA training. Cover art style, subject appearance, clothing, pose, lighting, camera framing, and background. Output only the description with no preamble.",
+        CaptionStyle.ConceptFocus =>
+            "Output 15 to 30 concise comma-separated visual tags describing clothing, pose, expression, camera angle, lighting, and background without naming the recurring subject/style name. Short lowercase phrases only, no sentences or preamble.",
+        _ =>
+            "Output 15 to 35 concise comma-separated visual tags for diffusion LoRA training. Include art style, framing, subject appearance, clothing, pose, expression, lighting, and background. Short lowercase phrases only, no full sentences, no numbering, no preamble."
+    };
+
+    /// <summary>Detects common VLM alignment/safety refusal responses so they are never written into training .txt files.</summary>
+    public static bool LooksLikeRefusal(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string trimmed = raw.Trim();
+        foreach (string phrase in RefusalSnippets)
+        {
+            if (trimmed.Contains(phrase, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>Runs a non-destructive 1-image caption test to preview model speed, raw output, and normalized tags.</summary>
+    public static async Task<SingleCaptionTestResult> TestSingleImageAsync(
+        string imagePath,
+        AutoCaptionOptions options,
+        CancellationToken ct = default,
+        HttpMessageHandler? httpHandler = null,
+        Func<string, int, (byte[] Bytes, MediaFormat Format)?>? imagePreprocessor = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(imagePath);
+        ArgumentNullException.ThrowIfNull(options);
+        string fullPath = Path.GetFullPath(imagePath);
+        if (!File.Exists(fullPath))
+        {
+            throw new FileNotFoundException($"Image file not found: {fullPath}");
+        }
+
+        string resolvedModel = options.ModelName?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(resolvedModel) || resolvedModel.Equals("auto", StringComparison.OrdinalIgnoreCase))
+        {
+            var detected = await ListModelsAsync(options.EndpointUrl, options.ApiKey, ct, httpHandler).ConfigureAwait(false);
+            if (detected.Count == 0)
+            {
+                throw new InvalidOperationException($"No models detected on {options.EndpointUrl}.");
+            }
+            resolvedModel = detected[0];
+        }
+
+        var effectiveOptions = options with { ModelName = resolvedModel };
+        var preprocessor = imagePreprocessor ?? DefaultImagePreprocessor;
+        var probe = ImageHeaderParser.ParseFile(fullPath);
+        var entry = new MediaEntry
+        {
+            FullPath = fullPath,
+            RelativePath = Path.GetFileName(fullPath),
+            Subfolder = "(test)",
+            SizeBytes = new FileInfo(fullPath).Length,
+            Extension = Path.GetExtension(fullPath),
+            Format = probe.Format,
+            Kind = probe.Kind,
+            Width = probe.Width,
+            Height = probe.Height
+        };
+
+        using var http = httpHandler is null
+            ? new HttpClient()
+            : new HttpClient(httpHandler, disposeHandler: false);
+        http.Timeout = TimeSpan.FromSeconds(Math.Clamp(effectiveOptions.TimeoutSeconds, 10, 600));
+        if (!string.IsNullOrWhiteSpace(effectiveOptions.ApiKey))
+        {
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", effectiveOptions.ApiKey.Trim());
+        }
+
+        var sw = Stopwatch.StartNew();
+        string raw = await RequestCaptionAsync(http, entry, effectiveOptions, preprocessor, ct).ConfigureAwait(false);
+        sw.Stop();
+
+        bool refused = LooksLikeRefusal(raw);
+        string norm = refused
+            ? string.Empty
+            : NormalizeCaption(raw, effectiveOptions.TriggerWord, effectiveOptions.Style, effectiveOptions.MaxTagCount);
+
+        return new SingleCaptionTestResult
+        {
+            ImagePath = fullPath,
+            ResolvedModelName = resolvedModel,
+            RawOutput = raw.Trim(),
+            NormalizedCaption = norm,
+            WasRefusal = refused,
+            ElapsedMilliseconds = sw.ElapsedMilliseconds
+        };
+    }
 
     /// <summary>
     /// Optional platform-specific image downscaler (e.g., Windows WIC in LoraForge.App) invoked before
@@ -232,10 +351,12 @@ public static class AutoCaptioner
         int done = 0;
         int captioned = 0;
         int skipped = 0;
+        int refused = 0;
         int failed = 0;
         int consecutiveInitialFailures = 0;
         string? abortedReason = null;
         var errors = new ConcurrentBag<string>();
+        var writtenCaptionsByStem = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         using var http = httpHandler is null
             ? new HttpClient()
@@ -279,13 +400,23 @@ public static class AutoCaptioner
                         }
 
                         string rawCaption = await RequestCaptionAsync(http, entry, effectiveOptions, preprocessor, token).ConfigureAwait(false);
-                        string cleanCaption = NormalizeCaption(rawCaption, effectiveOptions.TriggerWord);
+                        if (effectiveOptions.RejectRefusals && LooksLikeRefusal(rawCaption))
+                        {
+                            Interlocked.Increment(ref refused);
+                            errors.Add($"{entry.RelativePath}: [REFUSED] {Truncate(rawCaption.Trim(), 120)}");
+                            int curRef = Interlocked.Increment(ref done);
+                            progress?.Report((curRef, total, $"[REFUSED] {entry.RelativePath}"));
+                            return;
+                        }
+
+                        string cleanCaption = NormalizeCaption(rawCaption, effectiveOptions.TriggerWord, effectiveOptions.Style, effectiveOptions.MaxTagCount);
                         if (string.IsNullOrWhiteSpace(cleanCaption))
                         {
                             throw new InvalidOperationException("Vision model returned an empty caption.");
                         }
 
                         await File.WriteAllTextAsync(sidecarPath, cleanCaption, Utf8NoBom, token).ConfigureAwait(false);
+                        writtenCaptionsByStem[Path.GetFileNameWithoutExtension(entry.FullPath)] = cleanCaption;
                         Interlocked.Increment(ref captioned);
                         Interlocked.Exchange(ref consecutiveInitialFailures, 0);
                         int curOk = Interlocked.Increment(ref done);
@@ -330,13 +461,23 @@ public static class AutoCaptioner
 
         ct.ThrowIfCancellationRequested();
 
+        bool syncedJsonl = false;
+        if (effectiveOptions.SyncMetadataJsonl && !writtenCaptionsByStem.IsEmpty)
+        {
+            syncedJsonl = CaptionCurator.SyncMetadataJsonlFiles(
+                Path.GetFullPath(effectiveOptions.DatasetDirectory),
+                writtenCaptionsByStem);
+        }
+
         return new AutoCaptionSummary
         {
             ResolvedModelName = resolvedModel,
             TotalImages = total,
             CaptionedCount = captioned,
             SkippedExistingCount = skipped,
+            RefusedCount = refused,
             FailedCount = failed,
+            MetadataJsonlSynced = syncedJsonl,
             AbortedReason = abortedReason,
             Errors = errors.OrderBy(e => e, StringComparer.OrdinalIgnoreCase).ToList()
         };
@@ -418,8 +559,12 @@ public static class AutoCaptioner
         }
     }
 
-    /// <summary>Cleans raw VLM output into comma-separated LoRA training tags with trigger prepended.</summary>
-    public static string NormalizeCaption(string raw, string? triggerWord)
+    /// <summary>Cleans raw VLM output (code fences, bullets, boilerplate chatter) into clean LoRA training captions with trigger prepended.</summary>
+    public static string NormalizeCaption(
+        string raw,
+        string? triggerWord,
+        CaptionStyle style = CaptionStyle.BooruTags,
+        int maxTagCount = 40)
     {
         if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
 
@@ -432,18 +577,52 @@ public static class AutoCaptioner
             {
                 cleaned = cleaned[..^3];
             }
+            cleaned = cleaned.Trim();
         }
 
-        // Strip common conversational preambles like "Tags:" or "Caption:".
-        foreach (string prefix in new[] { "tags:", "caption:", "description:", "here are the tags:" })
+        // Drop trailing "Note: ..." commentary lines often appended by VLMs.
+        int noteIdx = cleaned.IndexOf("\nNote:", StringComparison.OrdinalIgnoreCase);
+        if (noteIdx > 0) cleaned = cleaned[..noteIdx].Trim();
+
+        // Strip conversational intros repeatedly (e.g. "Sure, here are the tags:\nTags: ...").
+        bool strippedAny;
+        do
         {
-            if (cleaned.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            strippedAny = false;
+            foreach (string prefix in BoilerplatePrefixes)
             {
-                cleaned = cleaned[prefix.Length..].Trim();
+                if (cleaned.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    cleaned = cleaned[prefix.Length..].Trim();
+                    strippedAny = true;
+                }
             }
+        } while (strippedAny);
+
+        cleaned = cleaned.Trim().Trim('"', '\'');
+
+        if (style == CaptionStyle.NaturalLanguage)
+        {
+            string prose = Regex.Replace(cleaned, @"\s+", " ").Trim();
+            if (string.IsNullOrWhiteSpace(prose)) return string.Empty;
+            if (!string.IsNullOrWhiteSpace(triggerWord) &&
+                !prose.Contains(triggerWord.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return $"{triggerWord.Trim()}, {prose}";
+            }
+            return prose;
         }
 
-        cleaned = cleaned.Replace("\r\n", ", ").Replace('\n', ',').Trim().Trim('"', '\'');
+        // Tag-list mode: strip bullet/numbered list markers per line before splitting on commas.
+        var lines = cleaned.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var normalizedLines = new List<string>(lines.Length);
+        foreach (string line in lines)
+        {
+            string l = Regex.Replace(line, @"^(\s*[-*•]+|\s*\d+[\.\)])\s*", "").Trim();
+            if (!string.IsNullOrEmpty(l)) normalizedLines.Add(l);
+        }
+
+        string joined = string.Join(", ", normalizedLines);
 
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var parts = new List<string>();
@@ -455,9 +634,11 @@ public static class AutoCaptioner
             parts.Add(trig);
         }
 
-        foreach (string seg in cleaned.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        int cap = maxTagCount > 0 ? maxTagCount : int.MaxValue;
+        foreach (string seg in joined.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            string token = seg.Trim().TrimEnd('.');
+            if (parts.Count >= cap) break;
+            string token = seg.Trim().Trim('"', '\'').TrimEnd('.');
             if (token.Length == 0) continue;
             if (seen.Add(token))
             {
