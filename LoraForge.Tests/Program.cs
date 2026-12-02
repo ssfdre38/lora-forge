@@ -1217,6 +1217,8 @@ public static class TestRunner
                     $"LocalCpu {arch} should include Min-SNR-gamma/v-pred loss, aspect bucketing, and unified device selection");
                 Assert(plan.EmittedFiles[pyKey].Contains("--caption-dropout") && plan.EmittedFiles[pyKey].Contains("--noise-offset") && plan.EmittedFiles[pyKey].Contains("ema="),
                     $"LocalCpu {arch} should include CFG caption dropout, noise offset, and EMA loss telemetry");
+                Assert(plan.EmittedFiles[pyKey].Contains("torch.inference_mode()") && plan.EmittedFiles[pyKey].Contains("safe_vae_encode") && plan.EmittedFiles[pyKey].Contains(".contiguous().clone()"),
+                    $"LocalCpu {arch} should use inference_mode, OOM-safe VAE slicing, and cloned tensor slices to prevent .pt storage bloat");
             }
             if (!isVid && arch != BaseModelArch.Flux1)
             {

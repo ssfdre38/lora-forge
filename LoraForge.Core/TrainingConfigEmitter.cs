@@ -1901,7 +1901,7 @@ def compute_diffusion_loss(
                 return torch.device(req)
 
 
-            def detect_system_ram_gb() -> float:
+            def detect_system_ram_gb() -> tuple[float, float]:
                 try:
                     if os.name == "nt":
                         class MEMORYSTATUSEX(ctypes.Structure):
@@ -1919,15 +1919,21 @@ def compute_diffusion_loss(
                         st = MEMORYSTATUSEX()
                         st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
                         if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
-                            return st.ullTotalPhys / (1024.0 ** 3)
+                            total_gb = st.ullTotalPhys / (1024.0 ** 3)
+                            avail_phys = st.ullAvailPhys / (1024.0 ** 3)
+                            avail_commit = st.ullAvailPageFile / (1024.0 ** 3)
+                            return total_gb, min(avail_phys, avail_commit)
                     elif Path("/proc/meminfo").exists():
+                        total_gb, avail_gb = 16.0, 12.0
                         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
                             if line.startswith("MemTotal:"):
-                                kb = int(line.split()[1])
-                                return kb / (1024.0 ** 2)
+                                total_gb = int(line.split()[1]) / (1024.0 ** 2)
+                            elif line.startswith("MemAvailable:"):
+                                avail_gb = int(line.split()[1]) / (1024.0 ** 2)
+                        return total_gb, avail_gb
                 except Exception:
                     pass
-                return 16.0
+                return 16.0, 12.0
 
 
             def detect_hw_bf16() -> tuple[bool, str]:
@@ -1956,26 +1962,30 @@ def compute_diffusion_loss(
                 return has_hw_bf16
 
 
-            def resolve_grad_checkpoint(mode: str, ram_gb: float) -> bool:
+            def resolve_grad_checkpoint(mode: str, avail_ram_gb: float) -> bool:
                 m = (mode or "auto").lower()
                 if m == "on":
                     return True
                 if m == "off":
                     return False
                 if ARCH_KIND == "sd15":
-                    return ram_gb < 16.0
+                    return avail_ram_gb < 10.0
                 if ARCH_KIND in ("sdxl", "ponyxl"):
-                    return ram_gb < 40.0
+                    return avail_ram_gb < 28.0
                 return True
 
 
-            def resolve_cache_batch_size(requested: int, ram_gb: float) -> int:
+            def resolve_cache_batch_size(requested: int, avail_ram_gb: float, device_type: str = "cpu") -> int:
                 if requested > 0:
                     return max(1, requested)
+                # On CPU, batch=1 is BOTH faster (fits tighter in L2/L3 cache vs 512MB batch=4 spikes)
+                # AND uses 4x less commit memory (~134MB peak vs 536MB+ OOM risk on busy servers).
+                if device_type == "cpu":
+                    return 1
                 if ARCH_KIND == "sd15":
-                    return 4 if ram_gb >= 24.0 else (2 if ram_gb >= 12.0 else 1)
+                    return 4 if avail_ram_gb >= 12.0 else 2
                 if ARCH_KIND in ("sdxl", "ponyxl"):
-                    return 2 if ram_gb >= 32.0 else 1
+                    return 2 if avail_ram_gb >= 16.0 else 1
                 return 1
 
 
@@ -1989,12 +1999,12 @@ def compute_diffusion_loss(
                     torch.set_num_interop_threads(max(1, min(2, threads // 2)))
                 except RuntimeError:
                     pass
-                ram_gb = detect_system_ram_gb()
+                total_ram_gb, avail_ram_gb = detect_system_ram_gb()
                 hw_bf16, isa = detect_hw_bf16()
                 if device.type == "cpu":
                     use_amp = resolve_cpu_precision(precision_mode, hw_bf16)
                     amp_dtype = torch.bfloat16 if use_amp else torch.float32
-                    use_ckpt = resolve_grad_checkpoint(grad_ckpt_mode, ram_gb)
+                    use_ckpt = resolve_grad_checkpoint(grad_ckpt_mode, avail_ram_gb)
                     dev_desc = f"cpu | ISA={isa} (hw_bf16={hw_bf16})"
                 elif device.type == "cuda":
                     cuda_bf16 = torch.cuda.is_bf16_supported()
@@ -2016,10 +2026,10 @@ def compute_diffusion_loss(
                 print(
                     f"[CPU-TRAIN] PyTorch {torch.__version__} | arch={ARCH_KIND} | device={dev_desc} | "
                     f"compute={prec_lbl} | grad_ckpt={'on' if use_ckpt else 'off'} | "
-                    f"RAM={ram_gb:.1f}GB | threads={threads}/{logical}",
+                    f"RAM={avail_ram_gb:.1f}/{total_ram_gb:.1f}GB avail | threads={threads}/{logical}",
                     flush=True,
                 )
-                return device, use_amp, amp_dtype, use_ckpt, ram_gb
+                return device, use_amp, amp_dtype, use_ckpt, avail_ram_gb
 
 
             def load_index_duplicate_set(data_dir: Path) -> set[str]:
@@ -2366,6 +2376,20 @@ def compute_diffusion_loss(
                         flush=True,
                     )
 
+                def safe_vae_encode(vae_mod, pix_tensor):
+                    try:
+                        return vae_mod.encode(pix_tensor).latent_dist.sample()
+                    except RuntimeError as ex:
+                        if "not enough memory" not in str(ex).lower() and "out of memory" not in str(ex).lower():
+                            raise
+                        gc.collect()
+                        if hasattr(vae_mod, "enable_slicing"):
+                            vae_mod.enable_slicing()
+                        if hasattr(vae_mod, "enable_tiling"):
+                            vae_mod.enable_tiling()
+                        print("[CPU-TRAIN] WARN: low RAM during VAE encode — enabled slicing/tiling and retrying cleanly...", flush=True)
+                        return vae_mod.encode(pix_tensor).latent_dist.sample()
+
                 if ARCH_KIND in ("sdxl", "ponyxl"):
                     from diffusers import StableDiffusionXLPipeline
                     pipe = (
@@ -2374,6 +2398,8 @@ def compute_diffusion_loss(
                         else StableDiffusionXLPipeline.from_pretrained(model_id, torch_dtype=torch.float32)
                     )
                     vae = pipe.vae.eval().to(device=device, memory_format=torch.channels_last)
+                    if device.type == "cpu" and hasattr(vae, "enable_slicing"):
+                        vae.enable_slicing()
                     tok1, tok2 = pipe.tokenizer, pipe.tokenizer_2
                     te1 = pipe.text_encoder.eval().to(device)
                     te2 = pipe.text_encoder_2.eval().to(device)
@@ -2381,7 +2407,7 @@ def compute_diffusion_loss(
                     gc.collect()
                     scale = getattr(vae.config, "scaling_factor", 0.13025)
 
-                    with torch.no_grad():
+                    with torch.inference_mode():
                         if need_uncond:
                             ui1 = tok1([""], truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids.to(device)
                             ui2 = tok2([""], truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids.to(device)
@@ -2390,8 +2416,8 @@ def compute_diffusion_loss(
                             uo2 = uo2_full.hidden_states[CLIP_HIDDEN_INDEX]
                             atomic_torch_save(
                                 {
-                                    "prompt_embeds": torch.cat([uo1, uo2], dim=-1)[0].to("cpu", dtype=torch.bfloat16),
-                                    "pooled": uo2_full[0][0].to("cpu", dtype=torch.bfloat16),
+                                    "prompt_embeds": torch.cat([uo1, uo2], dim=-1)[0].to("cpu", dtype=torch.bfloat16).contiguous().clone(),
+                                    "pooled": uo2_full[0][0].to("cpu", dtype=torch.bfloat16).contiguous().clone(),
                                 },
                                 uncond_path,
                             )
@@ -2416,7 +2442,7 @@ def compute_diffusion_loss(
                                 if not pix_list:
                                     continue
                                 pix = torch.cat(pix_list, dim=0).to(device=device, memory_format=torch.channels_last)
-                                lat = (vae.encode(pix).latent_dist.sample() * scale).to("cpu", dtype=torch.bfloat16)
+                                lat = (safe_vae_encode(vae, pix) * scale).to("cpu", dtype=torch.bfloat16)
                                 i1 = tok1(caps, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids.to(device)
                                 i2 = tok2(caps, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids.to(device)
                                 o1 = te1(i1, output_hidden_states=True).hidden_states[CLIP_HIDDEN_INDEX]
@@ -2425,29 +2451,42 @@ def compute_diffusion_loss(
                                 prompt_emb = torch.cat([o1, o2], dim=-1).to("cpu", dtype=torch.bfloat16)
                                 pooled = o2_full[0].to("cpu", dtype=torch.bfloat16)
                                 for k, cf in enumerate(cfs):
-                                    atomic_torch_save({"latents": lat[k], "prompt_embeds": prompt_emb[k], "pooled": pooled[k], "bucket": (bw, bh)}, cf)
+                                    atomic_torch_save(
+                                        {
+                                            "latents": lat[k].contiguous().clone(),
+                                            "prompt_embeds": prompt_emb[k].contiguous().clone(),
+                                            "pooled": pooled[k].contiguous().clone(),
+                                            "bucket": (bw, bh),
+                                        },
+                                        cf,
+                                    )
+                                del pix, pix_list, lat, i1, i2, o1, o2_full, o2, prompt_emb, pooled
                                 done += len(cfs)
-                                if done % max(cache_batch, 8) < cache_batch or (done + skipped_bad) >= total_needed:
+                                if done % 25 < len(cfs):
+                                    gc.collect()
+                                if done % max(cache_batch, 10) < cache_batch or (done + skipped_bad) >= total_needed:
                                     report_cache_progress()
                     del vae, te1, te2, pipe
                 elif ARCH_KIND == "flux1":
                     from diffusers import AutoencoderKL
                     from transformers import CLIPTextModel, CLIPTokenizer, T5EncoderModel, T5TokenizerFast
                     vae = AutoencoderKL.from_pretrained(model_id, subfolder="vae", torch_dtype=torch.float32).eval().to(device=device, memory_format=torch.channels_last)
+                    if device.type == "cpu" and hasattr(vae, "enable_slicing"):
+                        vae.enable_slicing()
                     ctok = CLIPTokenizer.from_pretrained(model_id, subfolder="tokenizer")
                     ttok = T5TokenizerFast.from_pretrained(model_id, subfolder="tokenizer_2")
                     cenc = CLIPTextModel.from_pretrained(model_id, subfolder="text_encoder", torch_dtype=torch.bfloat16).eval().to(device)
                     tenc = T5EncoderModel.from_pretrained(model_id, subfolder="text_encoder_2", torch_dtype=torch.bfloat16).eval().to(device)
                     shift = getattr(vae.config, "shift_factor", 0.0) or 0.0
                     scale = getattr(vae.config, "scaling_factor", 0.3611)
-                    with torch.no_grad():
+                    with torch.inference_mode():
                         if need_uncond:
                             uci = ctok("", truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids.to(device)
                             uti = ttok("", truncation=True, padding="max_length", max_length=256, return_tensors="pt").input_ids.to(device)
                             atomic_torch_save(
                                 {
-                                    "prompt_embeds": tenc(uti)[0][0].to("cpu", dtype=torch.bfloat16),
-                                    "pooled": cenc(uci).pooler_output[0].to("cpu", dtype=torch.bfloat16),
+                                    "prompt_embeds": tenc(uti)[0][0].to("cpu", dtype=torch.bfloat16).contiguous().clone(),
+                                    "pooled": cenc(uci).pooler_output[0].to("cpu", dtype=torch.bfloat16).contiguous().clone(),
                                 },
                                 uncond_path,
                             )
@@ -2464,13 +2503,24 @@ def compute_diffusion_loss(
                                     skipped_bad += 1
                                     print(f"[CPU-TRAIN] WARN: skipping unreadable image {img_path.name}: {ex}", flush=True)
                                     continue
-                                lat = ((vae.encode(pix).latent_dist.sample() - shift) * scale).to("cpu", dtype=torch.bfloat16)
+                                lat = ((safe_vae_encode(vae, pix) - shift) * scale).to("cpu", dtype=torch.bfloat16)
                                 ci = ctok(caption, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids.to(device)
                                 ti = ttok(caption, truncation=True, padding="max_length", max_length=256, return_tensors="pt").input_ids.to(device)
                                 pooled = cenc(ci).pooler_output.to("cpu", dtype=torch.bfloat16)
                                 prompt_emb = tenc(ti)[0].to("cpu", dtype=torch.bfloat16)
-                                atomic_torch_save({"latents": lat[0], "prompt_embeds": prompt_emb[0], "pooled": pooled[0], "bucket": (bw, bh)}, cf)
+                                atomic_torch_save(
+                                    {
+                                        "latents": lat[0].contiguous().clone(),
+                                        "prompt_embeds": prompt_emb[0].contiguous().clone(),
+                                        "pooled": pooled[0].contiguous().clone(),
+                                        "bucket": (bw, bh),
+                                    },
+                                    cf,
+                                )
+                                del pix, lat, ci, ti, pooled, prompt_emb
                                 done += 1
+                                if done % 25 == 0:
+                                    gc.collect()
                                 if done % 5 == 0 or (done + skipped_bad) >= total_needed:
                                     report_cache_progress()
                     del vae, cenc, tenc
@@ -2482,15 +2532,17 @@ def compute_diffusion_loss(
                         else StableDiffusionPipeline.from_pretrained(model_id, torch_dtype=torch.float32)
                     )
                     vae = pipe.vae.eval().to(device=device, memory_format=torch.channels_last)
+                    if device.type == "cpu" and hasattr(vae, "enable_slicing"):
+                        vae.enable_slicing()
                     tok = pipe.tokenizer
                     te = pipe.text_encoder.eval().to(device)
                     del pipe.unet
                     gc.collect()
                     scale = getattr(vae.config, "scaling_factor", 0.18215)
-                    with torch.no_grad():
+                    with torch.inference_mode():
                         if need_uncond:
                             uids = tok([""], truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids.to(device)
-                            uemb = te(uids)[0][0].to("cpu", dtype=torch.bfloat16)
+                            uemb = te(uids)[0][0].to("cpu", dtype=torch.bfloat16).contiguous().clone()
                             atomic_torch_save({"prompt_embeds": uemb}, uncond_path)
 
                         for (bw, bh), bucket_items in needed_by_bucket.items():
@@ -2513,12 +2565,22 @@ def compute_diffusion_loss(
                                 if not pix_list:
                                     continue
                                 pix = torch.cat(pix_list, dim=0).to(device=device, memory_format=torch.channels_last)
-                                lat = (vae.encode(pix).latent_dist.sample() * scale).to("cpu", dtype=torch.bfloat16)
+                                lat = (safe_vae_encode(vae, pix) * scale).to("cpu", dtype=torch.bfloat16)
                                 ids = tok(caps, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids.to(device)
                                 emb = te(ids)[0].to("cpu", dtype=torch.bfloat16)
                                 for k, cf in enumerate(cfs):
-                                    atomic_torch_save({"latents": lat[k], "prompt_embeds": emb[k], "bucket": (bw, bh)}, cf)
+                                    atomic_torch_save(
+                                        {
+                                            "latents": lat[k].contiguous().clone(),
+                                            "prompt_embeds": emb[k].contiguous().clone(),
+                                            "bucket": (bw, bh),
+                                        },
+                                        cf,
+                                    )
+                                del pix, pix_list, lat, ids, emb
                                 done += len(cfs)
+                                if done % 25 < len(cfs):
+                                    gc.collect()
                                 if done % max(cache_batch, 12) < cache_batch or (done + skipped_bad) >= total_needed:
                                     report_cache_progress()
                     del vae, te, pipe
@@ -2567,8 +2629,8 @@ def compute_diffusion_loss(
                 stop_file = Path(args.stop_file) if args.stop_file else None
 
                 prec_arg = "fp32" if args.no_bf16 else args.precision
-                device, use_amp, amp_dtype, use_grad_ckpt, ram_gb = configure_runtime(args.device, args.threads, prec_arg, args.grad_checkpoint)
-                cache_batch = resolve_cache_batch_size(args.cache_batch_size, ram_gb)
+                device, use_amp, amp_dtype, use_grad_ckpt, avail_ram_gb = configure_runtime(args.device, args.threads, prec_arg, args.grad_checkpoint)
+                cache_batch = resolve_cache_batch_size(args.cache_batch_size, avail_ram_gb, device.type)
 
                 data_dir = Path(args.data_dir)
                 out_dir = Path(args.out_dir)
