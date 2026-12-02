@@ -217,7 +217,7 @@ tr:hover td { background: #1E2638; }
     <div class="brand">
       <img class="brand-logo" src="/favicon.svg" alt="LoRA Forge" width="22" height="22">
       <span>LoRA Forge</span>
-      <span class="brand-sub">— Headless Web Studio (Local CPU / CUDA / Cloud TPU • Haven Ready)</span>
+      <span class="brand-sub">— Headless Web Studio (Universal LoRAs for ComfyUI • A1111 / Forge • Diffusers • sd.cpp / Haven)</span>
     </div>
     <div class="top-actions">
       <span id="healthPill" class="pill"><span class="dot"></span>Connecting...</span>
@@ -234,7 +234,7 @@ tr:hover td { background: #1E2638; }
         <button class="nav-btn" data-tab="prep">2. Prep &amp; Auto-Caption</button>
         <button class="nav-btn" data-tab="tags">3. Tag Hygiene</button>
         <button class="nav-btn" data-tab="train">4. Training &amp; Config</button>
-        <button class="nav-btn" data-tab="inspect">5. SafeTensors &amp; Haven</button>
+        <button class="nav-btn" data-tab="inspect">5. SafeTensors &amp; Export</button>
         <button class="nav-btn" data-tab="video">6. Video LoRA Studio</button>
 
         <div class="side-card">
@@ -539,18 +539,18 @@ tr:hover td { background: #1E2638; }
         </div>
       </section>
 
-      <!-- TAB 5: SAFETENSORS & HAVEN -->
+      <!-- TAB 5: SAFETENSORS & EXPORT -->
       <section id="tab-inspect" class="view">
         <div class="card">
           <div class="row-nowrap">
             <input id="inspPath" type="text" placeholder="Server path to .safetensors LoRA file">
             <button id="runInspBtn" class="btn" type="button">Inspect Adapter</button>
-            <button id="runSidecarBtn" class="btn sec" type="button">Write Haven .json</button>
+            <button id="runSidecarBtn" class="btn sec" type="button">Write Metadata .json</button>
           </div>
           <div class="row-nowrap" style="margin-top:8px;">
-            <input id="convOutPath" type="text" placeholder="PEFT -> Haven output .safetensors path (optional)">
+            <input id="convOutPath" type="text" placeholder="Converted standard LoRA output .safetensors path (optional)">
             <input id="inspTrigger" type="text" placeholder="Trigger override (optional)" style="width:230px">
-            <button id="runConvBtn" class="btn sec" type="button">Convert PEFT &rarr; Haven</button>
+            <button id="runConvBtn" class="btn sec" type="button">Convert PEFT &rarr; Standard LoRA</button>
           </div>
         </div>
 
@@ -561,12 +561,12 @@ tr:hover td { background: #1E2638; }
           </div>
 
           <div class="card">
-            <div class="card-title">Live Haven Diffusion Bridge</div>
+            <div class="card-title">Optional Live Preview Bridge (Haven / sd-server)</div>
             <div class="row-nowrap" style="margin-bottom:8px;">
               <input id="havenUrl" type="text" value="http://127.0.0.1:1234">
-              <button id="probeHavenBtn" class="btn sec" type="button">Probe Haven</button>
+              <button id="probeHavenBtn" class="btn sec" type="button">Probe Server</button>
             </div>
-            <pre id="havenTel" class="log-box" style="flex:0 0 120px;margin-bottom:10px;">Click Probe Haven to verify live sd-server LoRA discovery.</pre>
+            <pre id="havenTel" class="log-box" style="flex:0 0 120px;margin-bottom:10px;">Optional: click Probe Server to connect to a running Haven Diffusion / sd-server instance.</pre>
             <div class="row-nowrap" style="margin-bottom:8px;">
               <input id="havenLora" type="text" placeholder="LoRA name (auto-filled on inspect)" style="width:140px">
               <input id="havenPrompt" type="text" value="cinematic portrait, high detail">
@@ -574,7 +574,7 @@ tr:hover td { background: #1E2638; }
               <button id="havenRenderBtn" class="btn" type="button">Render</button>
             </div>
             <div class="preview-box">
-              <span id="havenEmpty" class="preview-empty">Click Render to smoke-test a deployed LoRA live on Haven Diffusion.</span>
+              <span id="havenEmpty" class="preview-empty">Optional: click Render to smoke-test a LoRA live on a connected Haven Diffusion / sd-server instance.</span>
               <img id="havenImg" alt="Haven smoke-test render" style="display:none;">
             </div>
             <div class="row" style="margin-top:8px;justify-content:flex-end;">

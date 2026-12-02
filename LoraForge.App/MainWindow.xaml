@@ -636,7 +636,7 @@
                                Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"
                                VerticalAlignment="Center" Margin="0,0,9,0"/>
                         <TextBlock Text="LoRA Forge" FontSize="14" FontWeight="Bold" Foreground="#F8FAFC" VerticalAlignment="Center"/>
-                        <TextBlock Text="  —  Diffusion Dataset Prep, Auto-Caption &amp; Local/CUDA/TPU Studio (Haven Ready)" FontSize="12" Foreground="#64748B" VerticalAlignment="Center"/>
+                        <TextBlock Text="  —  Universal Diffusion LoRA Studio (ComfyUI • A1111 / Forge • Diffusers • sd.cpp / Haven)" FontSize="12" Foreground="#64748B" VerticalAlignment="Center"/>
                     </StackPanel>
 
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" WindowChrome.IsHitTestVisibleInChrome="True">
@@ -685,7 +685,7 @@
                                 <RadioButton x:Name="NavPrep" Content="2. Prep &amp; Auto-Caption" Style="{StaticResource NavRadio}" Checked="NavChanged"/>
                                 <RadioButton x:Name="NavTags" Content="3. Tag Hygiene" Style="{StaticResource NavRadio}" Checked="NavChanged"/>
                                 <RadioButton x:Name="NavEmit" Content="4. Training &amp; Config" Style="{StaticResource NavRadio}" Checked="NavChanged"/>
-                                <RadioButton x:Name="NavInspect" Content="5. SafeTensors &amp; Haven" Style="{StaticResource NavRadio}" Checked="NavChanged"/>
+                                <RadioButton x:Name="NavInspect" Content="5. SafeTensors &amp; Export" Style="{StaticResource NavRadio}" Checked="NavChanged"/>
                                 <RadioButton x:Name="NavVideo" Content="6. Video LoRA Studio" Style="{StaticResource NavRadio}" Checked="NavChanged"/>
 
                                 <Border Margin="14,16,14,0" Padding="12" Background="#141923" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="8">
@@ -1188,7 +1188,7 @@
 
                                     <TextBlock Text="BUNDLE OPTIONS" Foreground="#64748B" FontSize="10.5" FontWeight="Bold" Margin="0,6,0,4"/>
                                     <CheckBox x:Name="EmitAutoCapCheck" Content="Emit auto-captioner script (auto_caption.py)" IsChecked="True" Checked="EmitToggle_Changed" Unchecked="EmitToggle_Changed"/>
-                                    <CheckBox x:Name="EmitHavenSidecarCheck" Content="Emit Haven Diffusion sidecar (.json)" IsChecked="True" Checked="EmitToggle_Changed" Unchecked="EmitToggle_Changed"/>
+                                    <CheckBox x:Name="EmitHavenSidecarCheck" Content="Emit metadata sidecar (.json)" IsChecked="True" Checked="EmitToggle_Changed" Unchecked="EmitToggle_Changed" ToolTip="Writes an optional .json metadata sidecar alongside the universal .safetensors LoRA"/>
 
                                     <Border Background="#0F131C" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,8,0,10">
                                         <TextBlock x:Name="EmitScheduleLbl" Text="Steps: — | Est. VRAM: —" FontSize="12" Foreground="#10B981" TextWrapping="Wrap"/>
@@ -1232,7 +1232,7 @@
                                                 </StackPanel>
                                                 <StackPanel Margin="0,0,0,6">
                                                     <TextBlock Text="Save Every Steps" Foreground="#94A3B8" FontSize="10.5"/>
-                                                    <TextBox x:Name="EmitCpuSaveEveryBox" Text="250" TextChanged="EmitText_Changed" ToolTip="Saves a Haven-ready .safetensors + resumable state every N steps (0 = epochs only)"/>
+                                                    <TextBox x:Name="EmitCpuSaveEveryBox" Text="250" TextChanged="EmitText_Changed" ToolTip="Saves a universal .safetensors checkpoint + resumable state every N steps (0 = epochs only)"/>
                                                 </StackPanel>
                                                 <StackPanel Margin="0,0,6,0">
                                                     <TextBlock Text="Max Samples (0=all)" Foreground="#94A3B8" FontSize="10.5"/>
@@ -1256,7 +1256,7 @@
                                             </Grid>
                                             <StackPanel Orientation="Horizontal">
                                                 <Button x:Name="RunCpuTrainBtn" Content="Run Local CPU Training" Style="{StaticResource PrimaryBtn}" Margin="0,0,8,0" Click="RunLocalCpuTrain_Click"/>
-                                                <Button x:Name="CancelCpuTrainBtn" Content="Stop &amp; Save" Style="{StaticResource SecondaryBtn}" IsEnabled="False" Click="CancelActiveOp_Click" ToolTip="Finishes the current step/batch and saves a resumable Haven .safetensors checkpoint cleanly"/>
+                                                <Button x:Name="CancelCpuTrainBtn" Content="Stop &amp; Save" Style="{StaticResource SecondaryBtn}" IsEnabled="False" Click="CancelActiveOp_Click" ToolTip="Finishes the current step/batch and saves a resumable universal .safetensors checkpoint cleanly"/>
                                             </StackPanel>
                                         </StackPanel>
                                     </Border>
@@ -1427,10 +1427,10 @@
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="Trigger Override:" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                <TextBox x:Name="InspectTriggerOverrideBox" Grid.Column="1" Tag="Optional trigger override (comma-separated)" Margin="0,0,10,0" ToolTip="Optional comma-separated trigger words for Haven sidecar or PEFT conversion"/>
-                                <Button x:Name="ConvertPeftBtn" Grid.Column="2" Content="Convert PEFT -> Haven..." Style="{StaticResource SecondaryBtn}" Margin="0,0,8,0" IsEnabled="False" Click="ConvertPeftToHaven_Click"/>
-                                <Button x:Name="WriteSidecarBtn" Grid.Column="3" Content="Write Haven .json Sidecar" Style="{StaticResource SecondaryBtn}" Margin="0,0,8,0" IsEnabled="False" Click="WriteHavenSidecar_Click"/>
-                                <Button x:Name="DeployHavenBtn" Grid.Column="4" Content="Deploy to Haven lora-models..." Style="{StaticResource PrimaryBtn}" IsEnabled="False" Click="DeployToHaven_Click"/>
+                                <TextBox x:Name="InspectTriggerOverrideBox" Grid.Column="1" Tag="Optional trigger override (comma-separated)" Margin="0,0,10,0" ToolTip="Optional comma-separated trigger words for metadata sidecar or PEFT conversion"/>
+                                <Button x:Name="ConvertPeftBtn" Grid.Column="2" Content="Convert PEFT -> Standard LoRA..." Style="{StaticResource SecondaryBtn}" Margin="0,0,8,0" IsEnabled="False" Click="ConvertPeftToHaven_Click" ToolTip="Convert raw Hugging Face PEFT LoRA keys to universal ComfyUI / A1111 / Forge / sd.cpp / Haven format"/>
+                                <Button x:Name="WriteSidecarBtn" Grid.Column="3" Content="Write Metadata .json" Style="{StaticResource SecondaryBtn}" Margin="0,0,8,0" IsEnabled="False" Click="WriteHavenSidecar_Click"/>
+                                <Button x:Name="DeployHavenBtn" Grid.Column="4" Content="Copy to LoRA Folder..." Style="{StaticResource PrimaryBtn}" IsEnabled="False" Click="DeployToHaven_Click" ToolTip="Copy .safetensors (+ metadata .json) into your ComfyUI, A1111/Forge, or Haven lora-models folder"/>
                             </Grid>
                         </Border>
 
@@ -1451,17 +1451,17 @@
                             <Border Grid.Column="2" Background="#141923" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="8" Padding="14">
                                 <DockPanel>
                                     <StackPanel DockPanel.Dock="Top">
-                                        <TextBlock Text="LIVE HAVEN DIFFUSION BRIDGE" FontSize="11" FontWeight="Bold" Foreground="#06B6D4" Margin="0,0,0,8"/>
+                                        <TextBlock Text="OPTIONAL LIVE PREVIEW BRIDGE (HAVEN / SD-SERVER)" FontSize="11" FontWeight="Bold" Foreground="#06B6D4" Margin="0,0,0,8"/>
                                         <Grid Margin="0,0,0,8">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*"/>
                                                 <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
                                             <TextBox x:Name="HavenUrlBox" Grid.Column="0" Text="http://127.0.0.1:1234" Margin="0,0,8,0"/>
-                                            <Button x:Name="ProbeHavenBtn" Grid.Column="1" Content="Probe Haven" Style="{StaticResource SecondaryBtn}" Click="ProbeHaven_Click"/>
+                                            <Button x:Name="ProbeHavenBtn" Grid.Column="1" Content="Probe Server" Style="{StaticResource SecondaryBtn}" Click="ProbeHaven_Click"/>
                                         </Grid>
 
-                                        <TextBox x:Name="HavenTelemetryBox" IsReadOnly="True" AcceptsReturn="True" Height="115" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Background="#0F131C" FontFamily="Consolas" FontSize="11" Margin="0,0,0,10" Text="Click 'Probe Haven' to verify live sd-server LoRA discovery."/>
+                                        <TextBox x:Name="HavenTelemetryBox" IsReadOnly="True" AcceptsReturn="True" Height="115" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Background="#0F131C" FontFamily="Consolas" FontSize="11" Margin="0,0,0,10" Text="Optional: click 'Probe Server' to connect to a running Haven Diffusion / sd-server instance for live LoRA discovery."/>
 
                                         <DockPanel Margin="0,0,0,4">
                                             <TextBlock Text="Smoke-Test Prompt &amp; LoRA Weight" Foreground="#94A3B8" FontSize="11" VerticalAlignment="Center"/>
@@ -1483,7 +1483,7 @@
 
                                     <Border Background="#0B0D14" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="6" ClipToBounds="True">
                                         <Grid>
-                                            <TextBlock x:Name="HavenSmokePlaceholder" Text="Inspect a deployed LoRA and click Render to preview live Haven Diffusion output."
+                                            <TextBlock x:Name="HavenSmokePlaceholder" Text="Optional: inspect a LoRA and click Render to smoke-test live on Haven Diffusion / sd-server."
                                                        Foreground="#475569" FontSize="11.5" TextWrapping="Wrap" TextAlignment="Center"
                                                        HorizontalAlignment="Center" VerticalAlignment="Center" Margin="20"/>
                                             <Image x:Name="HavenSmokeImage" Stretch="Uniform"/>

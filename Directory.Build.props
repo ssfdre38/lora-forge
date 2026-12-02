@@ -11,7 +11,7 @@
     <RepositoryUrl>https://github.com/ssfdre38/lora-forge</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageProjectUrl>https://github.com/ssfdre38/lora-forge</PackageProjectUrl>
-    <Description>Zero-bloat .NET 10 diffusion LoRA dataset prep, tag hygiene, WD14/VLM auto-captioning, and Local CPU/GPU/Cloud TPU training workbench.</Description>
+    <Description>Zero-bloat .NET 10 universal diffusion LoRA studio for dataset prep, tag hygiene, WD14/VLM auto-captioning, and Local CPU/GPU/Cloud TPU training — exporting standard .safetensors adapters for ComfyUI, Automatic1111/Forge, Diffusers, stable-diffusion.cpp, and Haven.</Description>
     <Deterministic>true</Deterministic>
     <Features>strict</Features>
   </PropertyGroup>

@@ -1742,7 +1742,7 @@ public partial class MainWindow : Window
             sb.AppendLine($"Tensors / Data    : {info.TensorCount:N0} tensors ({LoraForge.Core.Program.FormatSize(info.TotalTensorBytes)})");
             sb.AppendLine($"Detected Arch     : {info.DetectedArchitecture ?? "Unknown"}");
             sb.AppendLine($"Rank / Alpha      : dim={info.InferredRank?.ToString() ?? "?"} | alpha={info.NetworkAlpha?.ToString("0.##", CultureInfo.InvariantCulture) ?? "?"}");
-            sb.AppendLine($"Recommended Weight: {info.RecommendedWeight:0.00} (Haven Diffusion heuristic)");
+            sb.AppendLine($"Recommended Weight: {info.RecommendedWeight:0.00} (suggested heuristic)");
             sb.AppendLine($"Output Name       : {info.OutputName ?? "N/A"}");
             sb.AppendLine($"Base Model        : {info.BaseModelName ?? info.BaseModelVersion ?? "N/A"}");
             sb.AppendLine($"Resolution        : {info.Resolution ?? "N/A"}");
@@ -1752,7 +1752,7 @@ public partial class MainWindow : Window
             {
                 sb.AppendLine($"Top Tags          : {string.Join(", ", info.TopTags)}");
             }
-            sb.AppendLine($"Sibling Sidecar   : {info.SidecarPath ?? "None (click 'Write Haven .json Sidecar' to create)"}");
+            sb.AppendLine($"Sibling Sidecar   : {info.SidecarPath ?? "None (click 'Write Metadata .json' to create)"}");
             sb.AppendLine("\nRAW __metadata__ KEYS:");
             foreach (var kv in info.Metadata.OrderBy(k => k.Key))
             {
@@ -1781,10 +1781,10 @@ public partial class MainWindow : Window
         string stem = Path.GetFileNameWithoutExtension(_lastInspection.FilePath);
         var dlg = new SaveFileDialog
         {
-            Title = "Save Haven-Compatible SafeTensors LoRA",
+            Title = "Save Universal Standard SafeTensors LoRA",
             Filter = "SafeTensors LoRA (*.safetensors)|*.safetensors",
             InitialDirectory = dir,
-            FileName = $"{stem}_haven.safetensors"
+            FileName = $"{stem}_lora.safetensors"
         };
         if (dlg.ShowDialog() != true) return;
 
@@ -1806,10 +1806,10 @@ public partial class MainWindow : Window
 
             InspectPathBox.Text = summary.OutputPath;
             InspectAdapter(summary.OutputPath);
-            StatusText.Text = $"Converted to Haven format: {summary.RenamedTensors:N0} renamed, {summary.InjectedAlphaScalars:N0} .alpha scalars injected.";
+            StatusText.Text = $"Converted to universal LoRA format: {summary.RenamedTensors:N0} renamed, {summary.InjectedAlphaScalars:N0} .alpha scalars injected.";
             MessageBox.Show(
-                $"Converted LoRA successfully!\n\nFile: {summary.OutputPath}\nArch: {summary.TargetArchitecture}\nRenamed tensors: {summary.RenamedTensors:N0}\nInjected .alpha scalars: {summary.InjectedAlphaScalars:N0} (alpha={summary.EffectiveAlpha:0.##})",
-                "PEFT -> Haven Conversion Complete",
+                $"Converted LoRA successfully! Compatible with ComfyUI, A1111/Forge, Diffusers, sd.cpp, and Haven.\n\nFile: {summary.OutputPath}\nArch: {summary.TargetArchitecture}\nRenamed tensors: {summary.RenamedTensors:N0}\nInjected .alpha scalars: {summary.InjectedAlphaScalars:N0} (alpha={summary.EffectiveAlpha:0.##})",
+                "PEFT -> Standard LoRA Conversion Complete",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
         }
@@ -1830,7 +1830,7 @@ public partial class MainWindow : Window
         {
             string written = SafeTensorsInspector.WriteHavenSidecar(_lastInspection, InspectTriggerOverrideBox.Text.Trim());
             InspectAdapter(_lastInspection.FilePath);
-            StatusText.Text = $"Wrote Haven Diffusion sidecar: {written}";
+            StatusText.Text = $"Wrote metadata sidecar: {written}";
         }
         catch (Exception ex)
         {
@@ -1848,7 +1848,7 @@ public partial class MainWindow : Window
 
         var dlg = new OpenFolderDialog
         {
-            Title = "Select Haven Diffusion lora-models Directory",
+            Title = "Select Target LoRA Models Folder (ComfyUI / A1111 / Forge / Haven)",
             InitialDirectory = Directory.Exists(defaultHavenDir) ? defaultHavenDir : Path.GetDirectoryName(_lastInspection.FilePath)
         };
         if (dlg.ShowDialog() != true) return;
@@ -1862,10 +1862,10 @@ public partial class MainWindow : Window
                 _lastInspection with { FilePath = dstWeights },
                 InspectTriggerOverrideBox.Text.Trim());
 
-            StatusText.Text = $"Deployed {Path.GetFileName(dstWeights)} + {Path.GetFileName(dstInfoPath)} to {dlg.FolderName}.";
+            StatusText.Text = $"Copied {Path.GetFileName(dstWeights)} + {Path.GetFileName(dstInfoPath)} to {dlg.FolderName}.";
             MessageBox.Show(
-                $"Deployed LoRA and Haven sidecar:\n\n{dstWeights}\n{dstInfoPath}",
-                "Deployed to Haven",
+                $"Copied universal LoRA and metadata sidecar:\n\n{dstWeights}\n{dstInfoPath}",
+                "Copied to LoRA Folder",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
         }
