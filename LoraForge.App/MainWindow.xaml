@@ -442,13 +442,13 @@
                                     </ControlTemplate>
                                 </ToggleButton.Template>
                             </ToggleButton>
-                            <ContentPresenter x:Name="ContentSite"
-                                              IsHitTestVisible="False"
-                                              Content="{TemplateBinding SelectionBoxItem}"
-                                              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
-                                              Margin="9,5,28,5"
-                                              VerticalAlignment="Center"
-                                              HorizontalAlignment="Left"/>
+                            <Border Margin="9,5,28,5" ClipToBounds="True" IsHitTestVisible="False">
+                                <ContentPresenter x:Name="ContentSite"
+                                                  Content="{TemplateBinding SelectionBoxItem}"
+                                                  ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                                  VerticalAlignment="Center"
+                                                  HorizontalAlignment="Left"/>
+                            </Border>
                             <Popup x:Name="Popup"
                                    Placement="Bottom"
                                    IsOpen="{TemplateBinding IsDropDownOpen}"
@@ -850,9 +850,9 @@
                     <!-- TAB 2: PREP & AUTO-CAPTION -->
                     <Grid x:Name="ViewPrep" Visibility="Collapsed">
                         <Grid.RowDefinitions>
-                            <RowDefinition Height="1.35*" MinHeight="220"/>
+                            <RowDefinition Height="Auto" MaxHeight="455"/>
                             <RowDefinition Height="8"/>
-                            <RowDefinition Height="1*" MinHeight="130"/>
+                            <RowDefinition Height="*" MinHeight="110"/>
                         </Grid.RowDefinitions>
 
                         <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
@@ -883,7 +883,7 @@
                                             <ColumnDefinition Width="*"/>
                                             <ColumnDefinition Width="Auto"/>
                                         </Grid.ColumnDefinitions>
-                                        <TextBox x:Name="PrepOutDirBox" Grid.Column="0" Margin="0,0,8,0"/>
+                                        <TextBox x:Name="PrepOutDirBox" Grid.Column="0" Tag="Auto-defaults to &lt;dataset&gt;\_lora_forge_staged" Margin="0,0,8,0"/>
                                         <Button Grid.Column="1" Content="Browse..." Style="{StaticResource SecondaryBtn}" Click="BrowsePrepOutDir_Click"/>
                                     </Grid>
 
@@ -930,7 +930,7 @@
                                     </ComboBox>
 
                                     <TextBlock Text="Target Directory (defaults to Staged or Scanned folder)" Foreground="#94A3B8" FontSize="11.5" Margin="0,0,0,4"/>
-                                    <TextBox x:Name="CapTargetDirBox" Margin="0,0,0,8"/>
+                                    <TextBox x:Name="CapTargetDirBox" Tag="Uses Scanned/Staged folder if blank" Margin="0,0,0,8"/>
 
                                     <!-- WD14 LOCAL ONNX SETTINGS -->
                                     <StackPanel x:Name="Wd14SettingsPanel" Visibility="Visible">
@@ -958,7 +958,7 @@
                                         </UniformGrid>
 
                                         <TextBlock Text="Exclude Tags (optional, comma-separated)" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,3"/>
-                                        <TextBox x:Name="CapWd14ExcludeBox" Text="" Margin="0,0,0,6" ToolTip="Optional tags to filter out, e.g. watermark, signature, english text"/>
+                                        <TextBox x:Name="CapWd14ExcludeBox" Text="" Tag="e.g. watermark, signature, english text" Margin="0,0,0,6" ToolTip="Optional tags to filter out, e.g. watermark, signature, english text"/>
                                         <CheckBox x:Name="CapWd14RatingCheck" Content="Include Danbooru rating tag (e.g. rating explicit / rating general)" IsChecked="False" Margin="0,0,0,6"/>
                                     </StackPanel>
 
@@ -1295,7 +1295,7 @@
                                     <ColumnDefinition Width="Auto"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
-                                <TextBox x:Name="TagDirBox" Grid.Column="0" Margin="0,0,10,0" ToolTip="Dataset or staged folder containing .txt / .caption sidecars"/>
+                                <TextBox x:Name="TagDirBox" Grid.Column="0" Tag="Dataset or staged folder containing .txt / .caption sidecars..." Margin="0,0,10,0" ToolTip="Dataset or staged folder containing .txt / .caption sidecars"/>
                                 <Button Grid.Column="1" Content="Browse..." Style="{StaticResource SecondaryBtn}" Margin="0,0,8,0" Click="BrowseTagDir_Click"/>
                                 <Button Grid.Column="2" Content="Analyze Tags" Style="{StaticResource PrimaryBtn}" Click="AnalyzeTags_Click"/>
                             </Grid>
@@ -1475,7 +1475,7 @@
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
-                                    <TextBox x:Name="VidSrcDirBox" Grid.Column="0" Margin="0,0,10,0" ToolTip="Folder containing MP4, WebM, MOV, MKV, GIF, or APNG clips"/>
+                                    <TextBox x:Name="VidSrcDirBox" Grid.Column="0" Tag="Drop or browse a folder containing MP4, WebM, MOV, MKV, GIF, or APNG clips..." Margin="0,0,10,0" ToolTip="Folder containing MP4, WebM, MOV, MKV, GIF, or APNG clips"/>
                                     <Button Grid.Column="1" Content="Browse Clips..." Style="{StaticResource SecondaryBtn}" Margin="0,0,8,0" Click="BrowseVidSrc_Click"/>
                                     <Button x:Name="ScanVideosBtn" Grid.Column="2" Content="Scan Video &amp; GIF Clips" Style="{StaticResource PrimaryBtn}" Click="ScanVideos_Click"/>
                                 </Grid>
@@ -1485,9 +1485,9 @@
 
                         <Grid Grid.Row="1" Margin="0,12,0,0">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="1.25*" MinWidth="320"/>
+                                <ColumnDefinition Width="1.2*" MinWidth="320"/>
                                 <ColumnDefinition Width="8"/>
-                                <ColumnDefinition Width="420" MinWidth="340"/>
+                                <ColumnDefinition Width="450" MinWidth="380"/>
                             </Grid.ColumnDefinitions>
 
                             <!-- VIDEO CLIP AUDIT GRID -->
@@ -1514,87 +1514,100 @@
                             <Border Grid.Column="2" Background="#141923" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="8" Padding="14">
                                 <Grid>
                                     <Grid.RowDefinitions>
-                                        <RowDefinition Height="1.35*" MinHeight="220"/>
-                                        <RowDefinition Height="8"/>
-                                        <RowDefinition Height="1*" MinHeight="100"/>
+                                        <RowDefinition Height="Auto" MaxHeight="310"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="*" MinHeight="95"/>
                                     </Grid.RowDefinitions>
 
                                     <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
-                                    <StackPanel>
-                                        <TextBlock Text="VIDEO STAGING &amp; KEYFRAME CAPTIONING" FontSize="11" FontWeight="Bold" Foreground="#8B5CF6" Margin="0,0,0,8"/>
+                                        <StackPanel Margin="0,0,4,0">
+                                            <TextBlock Text="VIDEO STAGING &amp; KEYFRAME CAPTIONING" FontSize="11" FontWeight="Bold" Foreground="#8B5CF6" Margin="0,0,0,8"/>
 
-                                        <UniformGrid Columns="2" Margin="0,0,0,8">
-                                            <StackPanel Margin="0,0,8,0">
-                                                <TextBlock Text="Trigger Token" Foreground="#94A3B8" FontSize="11"/>
-                                                <TextBox x:Name="VidTriggerBox" Text="motion_style"/>
-                                            </StackPanel>
-                                            <StackPanel>
-                                                <TextBlock Text="Keyframe Caption Engine" Foreground="#94A3B8" FontSize="11"/>
-                                                <ComboBox x:Name="VidCapEngineBox" SelectedIndex="0">
-                                                    <ComboBoxItem Content="Local WD14 ONNX (Consensus)"/>
-                                                    <ComboBoxItem Content="Ollama / OpenAI VLM"/>
-                                                </ComboBox>
-                                            </StackPanel>
-                                        </UniformGrid>
+                                            <Grid Margin="0,0,0,7">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="0.82*"/>
+                                                    <ColumnDefinition Width="1.18*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Grid.Column="0" Margin="0,0,8,0">
+                                                    <TextBlock Text="Trigger Token" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,2"/>
+                                                    <TextBox x:Name="VidTriggerBox" Text="motion_style"/>
+                                                </StackPanel>
+                                                <StackPanel Grid.Column="1">
+                                                    <TextBlock Text="Keyframe Caption Engine" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,2"/>
+                                                    <ComboBox x:Name="VidCapEngineBox" SelectedIndex="0">
+                                                        <ComboBoxItem Content="WD14 ONNX (Consensus)"/>
+                                                        <ComboBoxItem Content="Ollama / OpenAI VLM"/>
+                                                    </ComboBox>
+                                                </StackPanel>
+                                            </Grid>
 
-                                        <TextBlock Text="Staged Video Output Directory" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,3"/>
-                                        <Grid Margin="0,0,0,8">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <TextBox x:Name="VidOutDirBox" Grid.Column="0" Margin="0,0,8,0"/>
-                                            <Button Grid.Column="1" Content="Browse..." Style="{StaticResource SecondaryBtn}" Padding="10,5" Click="BrowseVidOut_Click"/>
-                                        </Grid>
+                                            <TextBlock Text="Staged Video Output Directory" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,2"/>
+                                            <Grid Margin="0,0,0,7">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBox x:Name="VidOutDirBox" Grid.Column="0" Tag="Auto-defaults to &lt;clips&gt;\_lora_forge_video_staged" Margin="0,0,8,0"/>
+                                                <Button Grid.Column="1" Content="Browse..." Style="{StaticResource SecondaryBtn}" Padding="10,6" Click="BrowseVidOut_Click"/>
+                                            </Grid>
 
-                                        <UniformGrid Columns="4" Margin="0,0,0,8">
-                                            <StackPanel Margin="0,0,6,0">
-                                                <TextBlock Text="Width" Foreground="#94A3B8" FontSize="10.5"/>
-                                                <TextBox x:Name="VidWidthBox" Text="832"/>
-                                            </StackPanel>
-                                            <StackPanel Margin="0,0,6,0">
-                                                <TextBlock Text="Height" Foreground="#94A3B8" FontSize="10.5"/>
-                                                <TextBox x:Name="VidHeightBox" Text="480"/>
-                                            </StackPanel>
-                                            <StackPanel Margin="0,0,6,0">
-                                                <TextBlock Text="FPS" Foreground="#94A3B8" FontSize="10.5"/>
-                                                <TextBox x:Name="VidFpsBox" Text="16"/>
-                                            </StackPanel>
-                                            <StackPanel>
-                                                <TextBlock Text="Frames" Foreground="#94A3B8" FontSize="10.5"/>
-                                                <TextBox x:Name="VidFramesBox" Text="49"/>
-                                            </StackPanel>
-                                        </UniformGrid>
+                                            <UniformGrid Columns="4" Margin="0,0,0,7">
+                                                <StackPanel Margin="0,0,6,0">
+                                                    <TextBlock Text="Width" Foreground="#94A3B8" FontSize="10.5" Margin="0,0,0,2"/>
+                                                    <TextBox x:Name="VidWidthBox" Text="832"/>
+                                                </StackPanel>
+                                                <StackPanel Margin="0,0,6,0">
+                                                    <TextBlock Text="Height" Foreground="#94A3B8" FontSize="10.5" Margin="0,0,0,2"/>
+                                                    <TextBox x:Name="VidHeightBox" Text="480"/>
+                                                </StackPanel>
+                                                <StackPanel Margin="0,0,6,0">
+                                                    <TextBlock Text="FPS" Foreground="#94A3B8" FontSize="10.5" Margin="0,0,0,2"/>
+                                                    <TextBox x:Name="VidFpsBox" Text="16"/>
+                                                </StackPanel>
+                                                <StackPanel>
+                                                    <TextBlock Text="Frames" Foreground="#94A3B8" FontSize="10.5" Margin="0,0,0,2"/>
+                                                    <TextBox x:Name="VidFramesBox" Text="49"/>
+                                                </StackPanel>
+                                            </UniformGrid>
 
-                                        <UniformGrid Columns="2" Margin="0,0,0,6">
-                                            <StackPanel Margin="0,0,8,0">
-                                                <TextBlock Text="Keyframes / Clip (1–5)" Foreground="#94A3B8" FontSize="10.5"/>
-                                                <TextBox x:Name="VidKeyframesBox" Text="3"/>
-                                            </StackPanel>
-                                            <StackPanel>
-                                                <TextBlock Text="Max Clips (0 = all)" Foreground="#94A3B8" FontSize="10.5"/>
-                                                <TextBox x:Name="VidMaxClipsBox" Text="0"/>
-                                            </StackPanel>
-                                        </UniformGrid>
+                                            <UniformGrid Columns="2" Margin="0,0,0,6">
+                                                <StackPanel Margin="0,0,8,0">
+                                                    <TextBlock Text="Keyframes / Clip (1–5)" Foreground="#94A3B8" FontSize="10.5" Margin="0,0,0,2"/>
+                                                    <TextBox x:Name="VidKeyframesBox" Text="3"/>
+                                                </StackPanel>
+                                                <StackPanel>
+                                                    <TextBlock Text="Max Clips (0 = all)" Foreground="#94A3B8" FontSize="10.5" Margin="0,0,0,2"/>
+                                                    <TextBox x:Name="VidMaxClipsBox" Text="0"/>
+                                                </StackPanel>
+                                            </UniformGrid>
 
-                                        <WrapPanel Margin="0,0,0,8">
-                                            <CheckBox x:Name="VidTranscodeCheck" Content="Normalize via ffmpeg (H.264)" IsChecked="True" Margin="0,2,12,2"/>
-                                            <CheckBox x:Name="VidStripAudioCheck" Content="Strip audio (T2V)" IsChecked="True" Margin="0,2,12,2"/>
-                                            <CheckBox x:Name="VidOverwriteCapCheck" Content="Overwrite .txt" IsChecked="False" Margin="0,2,0,2"/>
-                                        </WrapPanel>
-
-                                        <WrapPanel Margin="0,0,0,6">
-                                            <Button x:Name="VidCaptionBtn" Content="Caption Clips" Style="{StaticResource PrimaryBtn}" Margin="0,0,6,6" Click="CaptionVideos_Click"/>
-                                            <Button x:Name="VidDryRunBtn" Content="Dry-Run Prep" Style="{StaticResource SecondaryBtn}" Margin="0,0,6,6" Click="DryRunVideoPrep_Click"/>
-                                            <Button x:Name="VidStageBtn" Content="Stage Video Dataset" Style="{StaticResource PrimaryBtn}" Margin="0,0,6,6" Click="StageVideoDataset_Click"/>
-                                            <Button x:Name="VidCancelBtn" Content="Cancel" Style="{StaticResource SecondaryBtn}" Margin="0,0,0,6" IsEnabled="False" Click="CancelActiveOp_Click"/>
-                                        </WrapPanel>
-                                    </StackPanel>
+                                            <WrapPanel Margin="0,0,0,2">
+                                                <CheckBox x:Name="VidTranscodeCheck" Content="Normalize via ffmpeg (H.264)" IsChecked="True" Margin="0,2,12,2"/>
+                                                <CheckBox x:Name="VidStripAudioCheck" Content="Strip audio (T2V)" IsChecked="True" Margin="0,2,12,2"/>
+                                                <CheckBox x:Name="VidOverwriteCapCheck" Content="Overwrite .txt" IsChecked="False" Margin="0,2,0,2"/>
+                                            </WrapPanel>
+                                        </StackPanel>
                                     </ScrollViewer>
 
-                                    <GridSplitter Grid.Row="1" Style="{StaticResource DarkHorizontalSplitter}"/>
+                                    <!-- PINNED ACTION BUTTONS (NEVER CLIPPED) -->
+                                    <UniformGrid Grid.Row="1" Columns="2" Margin="0,8,0,10">
+                                        <Button x:Name="VidCaptionBtn" Content="Caption Clips" Style="{StaticResource PrimaryBtn}" Padding="10,7" Margin="0,0,6,6" Click="CaptionVideos_Click"/>
+                                        <Button x:Name="VidDryRunBtn" Content="Dry-Run Prep" Style="{StaticResource SecondaryBtn}" Padding="10,7" Margin="0,0,0,6" Click="DryRunVideoPrep_Click"/>
+                                        <Button x:Name="VidStageBtn" Content="Stage Video Dataset" Style="{StaticResource PrimaryBtn}" Padding="10,7" Margin="0,0,6,0" Click="StageVideoDataset_Click"/>
+                                        <Button x:Name="VidCancelBtn" Content="Cancel" Style="{StaticResource SecondaryBtn}" Padding="10,7" IsEnabled="False" Click="CancelActiveOp_Click"/>
+                                    </UniformGrid>
 
-                                    <TextBox x:Name="VidLogBox" Grid.Row="2" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Background="#0F131C" FontFamily="Consolas" FontSize="11.5" BorderThickness="0"/>
+                                    <!-- LABELED VIDEO LOG + TAB 4 HANDOFF -->
+                                    <DockPanel Grid.Row="2">
+                                        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+                                            <TextBlock Text="VIDEO STAGING &amp; CAPTIONING LOG" FontSize="10.5" FontWeight="Bold" Foreground="#10B981" VerticalAlignment="Center"/>
+                                            <Button DockPanel.Dock="Right" HorizontalAlignment="Right"
+                                                    Content="Train in Tab 4 &#x2192;" Style="{StaticResource SecondaryBtn}" Padding="8,3" FontSize="10.5"
+                                                    Click="OpenVideoInTab4_Click" ToolTip="Switch to Tab 4 configured for Video LoRA training (Wan 2.1/2.2 / LTX-2)"/>
+                                        </DockPanel>
+                                        <TextBox x:Name="VidLogBox" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Background="#0F131C" FontFamily="Consolas" FontSize="11.5" BorderThickness="1" BorderBrush="#1E2430"
+                                                 Text="Ready — browse a folder of MP4/WebM/GIF/APNG clips, scan to audit codecs &amp; durations, then run Caption Clips or Stage Video Dataset."/>
+                                    </DockPanel>
                                 </Grid>
                             </Border>
                         </Grid>

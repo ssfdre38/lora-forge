@@ -2110,6 +2110,29 @@ public partial class MainWindow : Window
         if (dlg.ShowDialog() == true) VidOutDirBox.Text = dlg.FolderName;
     }
 
+    private void OpenVideoInTab4_Click(object sender, RoutedEventArgs e)
+    {
+        if (!TrainingConfigEmitter.IsVideoArchitecture(GetSelectedArch()))
+        {
+            EmitArchBox.SelectedIndex = 4; // Wan 2.1 T2V
+        }
+        if (!string.IsNullOrWhiteSpace(VidTriggerBox.Text))
+        {
+            EmitTriggerBox.Text = VidTriggerBox.Text.Trim();
+        }
+        EmitVideoFpsBox.Text = VidFpsBox.Text.Trim();
+        EmitVideoFramesBox.Text = VidFramesBox.Text.Trim();
+        string stagedDir = !string.IsNullOrWhiteSpace(VidOutDirBox.Text) && Directory.Exists(VidOutDirBox.Text.Trim())
+            ? VidOutDirBox.Text.Trim()
+            : VidSrcDirBox.Text.Trim();
+        if (!string.IsNullOrWhiteSpace(stagedDir))
+        {
+            EmitCpuDataDirBox.Text = stagedDir;
+        }
+        NavEmit.IsChecked = true;
+        StatusText.Text = "Switched to Tab 4 configured for Video LoRA training.";
+    }
+
     private async void ScanVideos_Click(object sender, RoutedEventArgs e)
     {
         string dir = !string.IsNullOrWhiteSpace(VidSrcDirBox.Text) ? VidSrcDirBox.Text.Trim() : ScanDirBox.Text.Trim();
@@ -2131,11 +2154,15 @@ public partial class MainWindow : Window
 
         ScanVideosBtn.IsEnabled = false;
         VidCancelBtn.IsEnabled = true;
+        SetGlobalProgress(true, indeterminate: true);
         VidSummaryLbl.Text = "Scanning video & animated clips...";
         StatusText.Text = $"Scanning video clips in {dir}...";
 
         var progress = new Progress<(int Done, int Total, string File)>(p =>
-            StatusText.Text = $"Probing clips {p.Done:N0} / {p.Total:N0}: {p.File}");
+        {
+            if (p.Total > 0) SetGlobalProgress(true, indeterminate: false, percent: p.Done * 100.0 / p.Total);
+            StatusText.Text = $"Probing clips {p.Done:N0} / {p.Total:N0}: {p.File}";
+        });
 
         try
         {
@@ -2167,6 +2194,7 @@ public partial class MainWindow : Window
         {
             ScanVideosBtn.IsEnabled = true;
             VidCancelBtn.IsEnabled = false;
+            SetGlobalProgress(false);
         }
     }
 
@@ -2187,6 +2215,7 @@ public partial class MainWindow : Window
         VidDryRunBtn.IsEnabled = false;
         VidStageBtn.IsEnabled = false;
         VidCancelBtn.IsEnabled = true;
+        SetGlobalProgress(true, indeterminate: true);
 
         var opts = new VideoCaptionOptions
         {
@@ -2207,9 +2236,9 @@ public partial class MainWindow : Window
 
         var progress = new Progress<(int Done, int Total, string File)>(p =>
         {
+            if (p.Total > 0) SetGlobalProgress(true, indeterminate: false, percent: p.Done * 100.0 / p.Total);
             StatusText.Text = p.Total > 0 ? $"Captioning clips {p.Done:N0} / {p.Total:N0}: {p.File}" : p.File;
-            VidLogBox.AppendText(p.Total > 0 ? $"  [{p.Done}/{p.Total}] {p.File}\n" : $"  {p.File}\n");
-            VidLogBox.ScrollToEnd();
+            AppendBoundedLog(VidLogBox, p.Total > 0 ? $"  [{p.Done}/{p.Total}] {p.File}" : $"  {p.File}");
         });
 
         try
@@ -2233,6 +2262,7 @@ public partial class MainWindow : Window
             VidDryRunBtn.IsEnabled = true;
             VidStageBtn.IsEnabled = true;
             VidCancelBtn.IsEnabled = false;
+            SetGlobalProgress(false);
         }
     }
 
@@ -2259,6 +2289,7 @@ public partial class MainWindow : Window
         VidDryRunBtn.IsEnabled = false;
         VidStageBtn.IsEnabled = false;
         VidCancelBtn.IsEnabled = true;
+        SetGlobalProgress(true, indeterminate: true);
 
         var opts = new VideoPrepOptions
         {
@@ -2315,6 +2346,7 @@ public partial class MainWindow : Window
             VidDryRunBtn.IsEnabled = true;
             VidStageBtn.IsEnabled = true;
             VidCancelBtn.IsEnabled = false;
+            SetGlobalProgress(false);
         }
     }
 }
