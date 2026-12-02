@@ -129,10 +129,9 @@ public sealed class LoraForgeApiServer : IDisposable
             {
                 listener.ExclusiveAddressUse = true;
             }
-            else
-            {
-                listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            }
+            // Note: on Linux/Unix, .NET's SocketPal automatically applies SO_REUSEADDR (for fast TIME_WAIT restarts)
+            // without enabling SO_REUSEPORT. Explicitly setting SocketOptionName.ReuseAddress=true on Linux would
+            // also enable SO_REUSEPORT and allow duplicate processes to silently share/hijack the same port.
             listener.Start(backlog: 64);
         }
         catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
