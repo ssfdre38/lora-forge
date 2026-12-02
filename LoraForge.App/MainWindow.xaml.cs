@@ -1024,8 +1024,11 @@ public partial class MainWindow : Window
 
         var profile = BuildProjectSnapshot().Training with { Backend = ComputeTarget.LocalCpu };
         int maxSteps = int.TryParse(EmitCpuMaxStepsBox.Text, out int ms) ? Math.Max(0, ms) : 0;
+        int defaultSaveEvery = isVideo ? 50 : 250;
+        int saveEvery = int.TryParse(EmitCpuSaveEveryBox.Text, out int se) ? Math.Max(0, se) : defaultSaveEvery;
         int maxSamples = int.TryParse(EmitCpuMaxSamplesBox.Text, out int msamp) ? Math.Max(0, msamp) : 0;
         int threads = int.TryParse(EmitCpuThreadsBox.Text, out int th) ? Math.Max(0, th) : 0;
+        string resumeMode = EmitCpuResumeCheck.IsChecked == true ? "auto" : "none";
 
         _activeCts?.Cancel();
         _activeCts = new CancellationTokenSource();
@@ -1033,7 +1036,7 @@ public partial class MainWindow : Window
 
         RunCpuTrainBtn.IsEnabled = false;
         CancelCpuTrainBtn.IsEnabled = true;
-        EmitPreviewBox.Text = $"[LOCAL CPU TRAINING STARTED]\nArch    : {profile.Architecture}\nDataset : {dataDir}\nWorkDir : {workDir}\nModel   : {profile.BaseModelId}\n\n";
+        EmitPreviewBox.Text = $"[LOCAL CPU TRAINING STARTED]\nArch       : {profile.Architecture}\nDataset    : {dataDir}\nWorkDir    : {workDir}\nModel      : {profile.BaseModelId}\nSave Every : {(saveEvery > 0 ? $"{saveEvery} steps" : "epochs only")} | Auto-Resume: {resumeMode}\n\n";
         StatusText.Text = $"Running local CPU LoRA training ({profile.ProjectName})...";
 
         var log = new Progress<string>(line =>
@@ -1049,13 +1052,28 @@ public partial class MainWindow : Window
         try
         {
             var res = await Task.Run(
-                () => LocalCpuTrainer.RunTrainingAsync(profile, workDir, dataDir, maxSteps, maxSamples, threads, log, ct),
-                ct);
+                () => LocalCpuTrainer.RunTrainingAsync(
+                    profile,
+                    workDir,
+                    dataDir,
+                    maxSteps,
+                    maxSamples,
+                    threads,
+                    log,
+                    ct,
+                    saveEverySteps: saveEvery,
+                    resumeMode: resumeMode));
 
-            EmitPreviewBox.AppendText($"\n[LOCAL CPU TRAINING FINISHED] exit={res.ExitCode} | elapsed={res.Elapsed:hh\\:mm\\:ss} | output={(res.OutputExists ? res.ExpectedOutputSafeTensors : "(not written)")}\n");
-            StatusText.Text = res.ExitCode == 0 && res.OutputExists
-                ? $"Local CPU LoRA training complete! Saved: {res.ExpectedOutputSafeTensors}"
-                : $"Local CPU training exited with code {res.ExitCode}.";
+            string bestOut = res.OutputExists
+                ? res.ExpectedOutputSafeTensors
+                : (!string.IsNullOrEmpty(res.LatestCheckpointSafeTensors) ? res.LatestCheckpointSafeTensors : "(not written)");
+            string stateLabel = res.StoppedGracefully ? "STOPPED GRACEFULLY" : "FINISHED";
+            EmitPreviewBox.AppendText($"\n[LOCAL CPU TRAINING {stateLabel}] exit={res.ExitCode} | elapsed={res.Elapsed:hh\\:mm\\:ss} | output={bestOut}\n");
+            StatusText.Text = res.StoppedGracefully
+                ? $"Local CPU training paused cleanly. Saved: {bestOut}"
+                : (res.ExitCode == 0 && (res.OutputExists || !string.IsNullOrEmpty(res.LatestCheckpointSafeTensors))
+                    ? $"Local CPU LoRA training complete! Saved: {bestOut}"
+                    : $"Local CPU training exited with code {res.ExitCode}.");
         }
         catch (OperationCanceledException)
         {

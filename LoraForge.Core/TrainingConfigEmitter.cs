@@ -1617,6 +1617,7 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
             ? EmitLocalCpuVideoScript(p, spec, baseModel, safeProject, warmup)
             : EmitLocalCpuImageScript(p, spec, baseModel, safeProject, warmup);
 
+        int defaultSaveEvery = isVideo ? 50 : 250;
         string extraVideoPkgs = isVideo ? " imageio[ffmpeg] av" : "";
         string runPs1 = $$"""
             # LoRA Forge — Local CPU Baseline Training Runner ({{spec.DisplayName}})
@@ -1624,6 +1625,9 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
             param(
               [string]$DataDir = "./train",
               [int]$MaxSteps = 0,
+              [int]$SaveEverySteps = {{defaultSaveEvery}},
+              [string]$Resume = "auto",
+              [int]$CacheBatchSize = 0,
               [int]$Threads = 0
             )
             $ErrorActionPreference = "Stop"
@@ -1642,8 +1646,9 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
               & $Pip install --disable-pip-version-check diffusers peft transformers accelerate safetensors pillow sentencepiece{{extraVideoPkgs}}
             }
 
-            $argsList = @("./{{scriptName}}", "--data-dir", $DataDir)
+            $argsList = @("./{{scriptName}}", "--data-dir", $DataDir, "--save-every-steps", "$SaveEverySteps", "--resume", $Resume)
             if ($MaxSteps -gt 0) { $argsList += @("--max-steps", "$MaxSteps") }
+            if ($CacheBatchSize -gt 0) { $argsList += @("--cache-batch-size", "$CacheBatchSize") }
             if ($Threads -gt 0) { $argsList += @("--threads", "$Threads") }
             & $Py @argsList
             """;
@@ -1654,6 +1659,7 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
 
             # LoRA Forge — Local CPU Baseline Training Runner ({{spec.DisplayName}})
             DATA_DIR="${1:-./train}"
+            shift || true
             VENV_DIR="${HOME}/.local/share/lora-forge/train-cpu-venv"
             PY="$VENV_DIR/bin/python"
             PIP="$VENV_DIR/bin/pip"
@@ -1667,7 +1673,7 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
               "$PIP" install --disable-pip-version-check diffusers peft transformers accelerate safetensors pillow sentencepiece{{extraVideoPkgs}}
             fi
 
-            "$PY" "./{{scriptName}}" --data-dir "$DATA_DIR"
+            "$PY" "./{{scriptName}}" --data-dir "$DATA_DIR" --save-every-steps {{defaultSaveEvery}} --resume auto "$@"
             """;
 
         string readme = $"""
@@ -1680,13 +1686,14 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
             Est. Sys RAM   : ~{Math.Max(8.0, estRamGb):0.0} GB RAM (two-phase pre-cache frees VAE & text encoders before UNet/DiT training)
 
             Why this works cleanly on CPU-only boxes:
-            - Phase 1 pre-caches ALL VAE latents + text embeddings to ./cache_cpu/ once, then unloads VAE & CLIP/T5 from RAM.
-            - Phase 2 trains LoRA weights in oneDNN/AVX2 bf16 autocast tuned to physical CPU cores (no hyperthread GEMM thrashing).
+            - Phase 1 pre-caches ALL VAE latents + text embeddings to ./cache_cpu/ once (batched + channels_last + atomic .pt writes), skips exact duplicates from .loraforge-index.json, then unloads VAE & CLIP/T5 from RAM.
+            - Phase 2 auto-selects native AVX2 fp32 vs hardware AVX512-BF16/AMX, uses channels_last Conv2D UNets, and tunes thread count to physical CPU cores.
+            - Saves Haven-ready step checkpoints every {defaultSaveEvery} steps + resumable optimizer state (*_resume_state.pt) and cleanly saves an interrupted checkpoint on Stop / Ctrl+C.
             - Exports the exact same Haven Diffusion / stable-diffusion.cpp-native .safetensors + .json sidecar as GPU/TPU runs.
 
             Quick Start (Windows PowerShell):
-              .\run_cpu.ps1 -DataDir "D:\path\to\captioned_dataset" -MaxSteps 10   # fast 10-step baseline verification
-              .\run_cpu.ps1 -DataDir "D:\path\to\captioned_dataset"                # full training run
+              .\run_cpu.ps1 -DataDir "D:\path\to\captioned_dataset" -MaxSteps 10                 # fast 10-step baseline verification
+              .\run_cpu.ps1 -DataDir "D:\path\to\captioned_dataset" -MaxSteps 1000 -SaveEverySteps 250  # production CPU run with auto-resume
             """;
 
         return new Dictionary<string, string>
@@ -1727,6 +1734,7 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
             import math
             import os
             import shutil
+            import signal
             import sys
             import time
             from pathlib import Path
@@ -1734,9 +1742,9 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
             import numpy as np
             import torch
             import torch.nn.functional as F
-            from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
+            from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
             from PIL import Image, ImageOps
-            from safetensors.torch import save_file
+            from safetensors.torch import load_file, save_file
 
             IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
             ARCH_KIND = "{{archKind}}"
@@ -1753,9 +1761,49 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
             LORA_RANK = {{p.NetworkDim}}
             LORA_ALPHA = {{p.NetworkAlpha}}
             SAVE_EVERY_N_EPOCHS = 2
+            DEFAULT_SAVE_EVERY_STEPS = 250
             CLIP_HIDDEN_INDEX = {{(p.Architecture == BaseModelArch.PonyXl ? -3 : -2)}}
+            STOP_REQUESTED = False
 
             {{SharedHavenLoraExportPython}}
+
+
+            def fmt_eta(seconds: float) -> str:
+                s = max(0, int(round(seconds)))
+                h, rem = divmod(s, 3600)
+                m, sec = divmod(rem, 60)
+                if h > 0:
+                    return f"{h:02d}:{m:02d}:{sec:02d}"
+                return f"{m:02d}:{sec:02d}"
+
+
+            def _handle_stop_signal(_signum, _frame):
+                global STOP_REQUESTED
+                if not STOP_REQUESTED:
+                    print("[CPU-TRAIN] Signal received — finishing current unit and saving checkpoint...", flush=True)
+                STOP_REQUESTED = True
+
+
+            def install_stop_handlers() -> None:
+                for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+                    sig = getattr(signal, sig_name, None)
+                    if sig is not None:
+                        try:
+                            signal.signal(sig, _handle_stop_signal)
+                        except Exception:
+                            pass
+
+
+            def should_stop(stop_file: Path | None) -> bool:
+                if STOP_REQUESTED:
+                    return True
+                return stop_file is not None and stop_file.exists()
+
+
+            def atomic_torch_save(obj, dest: Path) -> None:
+                tmp = dest.with_name(dest.name + ".tmp")
+                torch.save(obj, tmp)
+                os.replace(tmp, dest)
 
 
             def detect_system_ram_gb() -> float:
@@ -1826,6 +1874,16 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                 return True
 
 
+            def resolve_cache_batch_size(requested: int, ram_gb: float) -> int:
+                if requested > 0:
+                    return max(1, requested)
+                if ARCH_KIND == "sd15":
+                    return 4 if ram_gb >= 24.0 else (2 if ram_gb >= 12.0 else 1)
+                if ARCH_KIND in ("sdxl", "ponyxl"):
+                    return 2 if ram_gb >= 32.0 else 1
+                return 1
+
+
             def configure_cpu_runtime(requested_threads: int, precision_mode: str, grad_ckpt_mode: str) -> tuple[bool, bool, float]:
                 logical = os.cpu_count() or 4
                 physical_est = max(1, logical // 2) if logical >= 4 else logical
@@ -1848,7 +1906,55 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                 return use_bf16, use_ckpt, ram_gb
 
 
-            def discover_samples(data_dir: Path, max_samples: int) -> list[tuple[Path, str]]:
+            def load_index_duplicate_set(data_dir: Path) -> set[str]:
+                dupes: set[str] = set()
+                for cand in (data_dir / ".loraforge-index.json", data_dir.parent / ".loraforge-index.json"):
+                    if not cand.exists():
+                        continue
+                    try:
+                        doc = json.loads(cand.read_text(encoding="utf-8"))
+                        groups = doc.get("DuplicateGroups") or doc.get("duplicateGroups") or []
+                        root = cand.parent.resolve()
+                        for grp in groups:
+                            mtype = str(grp.get("MatchType") or grp.get("matchType") or "")
+                            if mtype.lower() != "exactsha256":
+                                continue
+                            for rel in (grp.get("Duplicates") or grp.get("duplicates") or []):
+                                norm = str(rel).replace("\\", "/").strip("/")
+                                if norm:
+                                    dupes.add(norm.lower())
+                                    try:
+                                        dupes.add(str((root / norm).resolve()).lower())
+                                    except Exception:
+                                        pass
+                        if dupes:
+                            break
+                    except Exception:
+                        pass
+                return dupes
+
+
+            def discover_samples(data_dir: Path, max_samples: int, include_dupes: bool = False) -> tuple[list[tuple[Path, str]], int]:
+                dupe_set = set() if include_dupes else load_index_duplicate_set(data_dir)
+                skipped_dupes = 0
+                root_resolved = data_dir.resolve()
+
+                def is_dup(p: Path) -> bool:
+                    if not dupe_set:
+                        return False
+                    try:
+                        rel = str(p.resolve().relative_to(root_resolved)).replace("\\", "/").lower()
+                        if rel in dupe_set:
+                            return True
+                    except Exception:
+                        pass
+                    try:
+                        if str(p.resolve()).lower() in dupe_set:
+                            return True
+                    except Exception:
+                        pass
+                    return False
+
                 items: list[tuple[Path, str]] = []
                 meta_candidates = [data_dir / "metadata.jsonl", data_dir.parent / "metadata.jsonl"]
                 for mf in meta_candidates:
@@ -1863,13 +1969,19 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                             if not cand.exists():
                                 cand = data_dir / fn
                             if cand.exists() and cand.suffix.lower() in IMAGE_EXTS:
+                                if is_dup(cand):
+                                    skipped_dupes += 1
+                                    continue
                                 items.append((cand, (row.get("text") or TRIGGER_WORD).strip()))
-                        if items:
+                        if items or skipped_dupes > 0:
                             break
 
-                if not items:
+                if not items and skipped_dupes == 0:
                     for p in sorted(data_dir.rglob("*")):
                         if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+                            continue
+                        if is_dup(p):
+                            skipped_dupes += 1
                             continue
                         txt = p.with_suffix(".txt")
                         cap = txt.read_text(encoding="utf-8").strip() if txt.exists() else TRIGGER_WORD
@@ -1877,7 +1989,7 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
 
                 if max_samples > 0:
                     items = items[:max_samples]
-                return items
+                return items, skipped_dupes
 
 
             def load_pixel_tensor(img_path: Path, res: int) -> torch.Tensor:
@@ -1917,6 +2029,136 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                 }
 
 
+            def copy_haven_sidecar(out_dir: Path, stem_name: str) -> None:
+                local_sidecar = Path(f"./{PROJECT_NAME}.json")
+                if local_sidecar.exists():
+                    shutil.copy2(local_sidecar, out_dir / f"{stem_name}.json")
+
+
+            def save_resume_checkpoint(
+                model,
+                optimizer,
+                lr_sched,
+                out_dir: Path,
+                model_id: str,
+                global_step: int,
+                epoch: int,
+                next_batch_start: int,
+                tag: str,
+            ) -> Path:
+                stem = f"{PROJECT_NAME}_{tag}"
+                ckpt_st = out_dir / f"{stem}.safetensors"
+                export_haven_lora_safetensors(
+                    model,
+                    ckpt_st,
+                    ROOT_PREFIX,
+                    LORA_ALPHA,
+                    torch.float16,
+                    build_metadata(model_id, global_step),
+                )
+                copy_haven_sidecar(out_dir, stem)
+                lora_cpu = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+                state_path = out_dir / f"{PROJECT_NAME}_resume_state.pt"
+                atomic_torch_save(
+                    {
+                        "arch": ARCH_KIND,
+                        "rank": LORA_RANK,
+                        "alpha": LORA_ALPHA,
+                        "global_step": global_step,
+                        "epoch": epoch,
+                        "batch_start": next_batch_start,
+                        "lora_state": lora_cpu,
+                        "optimizer_state": optimizer.state_dict(),
+                        "scheduler_state": lr_sched.state_dict(),
+                        "latest_safetensors": str(ckpt_st),
+                    },
+                    state_path,
+                )
+                return ckpt_st
+
+
+            def load_haven_lora_into_peft(model, st_path: Path) -> int:
+                raw = load_file(str(st_path), device="cpu")
+                expected = get_peft_model_state_dict(model)
+                by_stem_part = {}
+                for k in expected.keys():
+                    clean = k
+                    for strip in ("base_model.model.", f"{ROOT_PREFIX}."):
+                        if clean.startswith(strip):
+                            clean = clean[len(strip):]
+                    if ".lora_A." in clean:
+                        by_stem_part[(clean.split(".lora_A.")[0], "down")] = k
+                    elif ".lora_B." in clean:
+                        by_stem_part[(clean.split(".lora_B.")[0], "up")] = k
+
+                mapped = {}
+                for k, v in raw.items():
+                    if k.endswith(".alpha"):
+                        continue
+                    clean = k
+                    for strip in ("base_model.model.", f"{ROOT_PREFIX}.", "lora_unet_"):
+                        if clean.startswith(strip):
+                            clean = clean[len(strip):]
+                    part = None
+                    stem = None
+                    for suf, pkind in (
+                        (".lora_down.weight", "down"),
+                        (".lora_up.weight", "up"),
+                        (".lora_A.default.weight", "down"),
+                        (".lora_B.default.weight", "up"),
+                        (".lora_A.weight", "down"),
+                        (".lora_B.weight", "up"),
+                    ):
+                        if clean.endswith(suf):
+                            stem = clean[:-len(suf)]
+                            part = pkind
+                            break
+                    if stem is not None and (stem, part) in by_stem_part:
+                        dst_key = by_stem_part[(stem, part)]
+                        mapped[dst_key] = v.to(dtype=expected[dst_key].dtype)
+
+                if mapped:
+                    set_peft_model_state_dict(model, mapped)
+                return len(mapped)
+
+
+            def try_resume_training(resume_arg: str, out_dir: Path, model, optimizer, lr_sched) -> tuple[int, int, int]:
+                if not resume_arg or resume_arg.lower() == "none":
+                    return 0, 0, 0
+                target = (out_dir / f"{PROJECT_NAME}_resume_state.pt") if resume_arg.lower() == "auto" else Path(resume_arg)
+                if not target.exists():
+                    if resume_arg.lower() != "auto":
+                        print(f"[CPU-TRAIN] WARN: --resume target not found ({target}); starting fresh.", flush=True)
+                    return 0, 0, 0
+
+                if target.suffix.lower() == ".safetensors":
+                    loaded_n = load_haven_lora_into_peft(model, target)
+                    print(f"[CPU-TRAIN] Resumed LoRA weights ({loaded_n} tensors) from {target}", flush=True)
+                    return 0, 0, 0
+
+                state = torch.load(target, map_location="cpu", weights_only=False)
+                if state.get("arch") != ARCH_KIND or int(state.get("rank", -1)) != LORA_RANK:
+                    print(
+                        f"[CPU-TRAIN] WARN: resume state mismatch (saved arch={state.get('arch')} rank={state.get('rank')} "
+                        f"vs current {ARCH_KIND} rank={LORA_RANK}); starting fresh.",
+                        flush=True,
+                    )
+                    return 0, 0, 0
+
+                set_peft_model_state_dict(model, state["lora_state"])
+                try:
+                    optimizer.load_state_dict(state["optimizer_state"])
+                    lr_sched.load_state_dict(state["scheduler_state"])
+                except Exception as ex:
+                    print(f"[CPU-TRAIN] WARN: restored LoRA weights, but reset optimizer state ({ex}).", flush=True)
+
+                gstep = int(state.get("global_step", 0))
+                ep = int(state.get("epoch", 0))
+                bstart = int(state.get("batch_start", 0))
+                print(f"[CPU-TRAIN] Resumed from {target} -> step={gstep}, epoch={ep + 1}, batch_offset={bstart}", flush=True)
+                return gstep, ep, bstart
+
+
             def lr_lambda(step: int, total_steps: int) -> float:
                 if step < WARMUP_STEPS:
                     return float(step + 1) / float(max(1, WARMUP_STEPS))
@@ -1924,7 +2166,14 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                 return max(0.05, 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
 
 
-            def precache_dataset(samples: list[tuple[Path, str]], model_id: str, cache_dir: Path, res: int) -> list[Path]:
+            def precache_dataset(
+                samples: list[tuple[Path, str]],
+                model_id: str,
+                cache_dir: Path,
+                res: int,
+                cache_batch: int,
+                stop_file: Path | None,
+            ) -> tuple[list[Path], bool]:
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 needed = []
                 cache_files = []
@@ -1932,15 +2181,35 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                     sig = hashlib.sha256(f"{ARCH_KIND}|{model_id}|{res}|{img_path.resolve()}|{caption}".encode("utf-8")).hexdigest()[:20]
                     cf = cache_dir / f"{sig}.pt"
                     cache_files.append(cf)
-                    if not cf.exists():
+                    if not (cf.exists() and cf.stat().st_size > 0):
                         needed.append((img_path, caption, cf))
 
+                already_cached = len(cache_files) - len(needed)
                 if not needed:
                     print(f"[CPU-TRAIN] Phase 1 Cache: all {len(cache_files)} samples already cached in {cache_dir}", flush=True)
-                    return cache_files
+                    return cache_files, False
 
-                print(f"[CPU-TRAIN] Phase 1 Cache: encoding {len(needed)}/{len(cache_files)} samples (VAE + text encoder)...", flush=True)
+                print(
+                    f"[CPU-TRAIN] Phase 1 Cache: encoding {len(needed)}/{len(cache_files)} samples "
+                    f"(reusing {already_cached} cached | batch={cache_batch} | VAE + text encoder)...",
+                    flush=True,
+                )
                 is_single_file = os.path.isfile(model_id) and model_id.lower().endswith(".safetensors")
+                t_cache_start = time.perf_counter()
+                done = 0
+                skipped_bad = 0
+                stopped_early = False
+
+                def report_cache_progress():
+                    elapsed = max(0.001, time.perf_counter() - t_cache_start)
+                    rate = done / elapsed
+                    rem = max(0, len(needed) - done - skipped_bad)
+                    eta = rem / max(rate, 1e-6)
+                    pct = 100.0 * (done + skipped_bad) / max(1, len(needed))
+                    print(
+                        f"[CPU-TRAIN] Cached {done}/{len(needed)} ({pct:.1f}% | {rate:.2f} img/s | ETA {fmt_eta(eta)})",
+                        flush=True,
+                    )
 
                 if ARCH_KIND in ("sdxl", "ponyxl"):
                     from diffusers import StableDiffusionXLPipeline
@@ -1949,30 +2218,48 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                         if is_single_file
                         else StableDiffusionXLPipeline.from_pretrained(model_id, torch_dtype=torch.float32)
                     )
-                    vae, tok1, tok2, te1, te2 = pipe.vae.eval(), pipe.tokenizer, pipe.tokenizer_2, pipe.text_encoder.eval(), pipe.text_encoder_2.eval()
+                    vae = pipe.vae.eval().to(memory_format=torch.channels_last)
+                    tok1, tok2, te1, te2 = pipe.tokenizer, pipe.tokenizer_2, pipe.text_encoder.eval(), pipe.text_encoder_2.eval()
                     del pipe.unet
                     gc.collect()
                     scale = getattr(vae.config, "scaling_factor", 0.13025)
 
                     with torch.no_grad():
-                        for idx, (img_path, caption, cf) in enumerate(needed, 1):
-                            pix = load_pixel_tensor(img_path, res)
+                        for start in range(0, len(needed), cache_batch):
+                            if should_stop(stop_file):
+                                stopped_early = True
+                                break
+                            chunk = needed[start:start + cache_batch]
+                            pix_list, caps, cfs = [], [], []
+                            for img_path, caption, cf in chunk:
+                                try:
+                                    pix_list.append(load_pixel_tensor(img_path, res))
+                                    caps.append(caption)
+                                    cfs.append(cf)
+                                except Exception as ex:
+                                    skipped_bad += 1
+                                    print(f"[CPU-TRAIN] WARN: skipping unreadable image {img_path.name}: {ex}", flush=True)
+                            if not pix_list:
+                                continue
+                            pix = torch.cat(pix_list, dim=0).to(memory_format=torch.channels_last)
                             lat = (vae.encode(pix).latent_dist.sample() * scale).to(torch.bfloat16)
-                            i1 = tok1(caption, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids
-                            i2 = tok2(caption, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids
+                            i1 = tok1(caps, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids
+                            i2 = tok2(caps, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids
                             o1 = te1(i1, output_hidden_states=True).hidden_states[CLIP_HIDDEN_INDEX]
                             o2_full = te2(i2, output_hidden_states=True)
                             o2 = o2_full.hidden_states[CLIP_HIDDEN_INDEX]
                             prompt_emb = torch.cat([o1, o2], dim=-1).to(torch.bfloat16)
                             pooled = o2_full[0].to(torch.bfloat16)
-                            torch.save({"latents": lat[0], "prompt_embeds": prompt_emb[0], "pooled": pooled[0]}, cf)
-                            if idx % 10 == 0 or idx == len(needed):
-                                print(f"[CPU-TRAIN] Cached {idx}/{len(needed)} samples", flush=True)
+                            for k, cf in enumerate(cfs):
+                                atomic_torch_save({"latents": lat[k], "prompt_embeds": prompt_emb[k], "pooled": pooled[k]}, cf)
+                            done += len(cfs)
+                            if done % max(cache_batch, 8) < cache_batch or (done + skipped_bad) >= len(needed):
+                                report_cache_progress()
                     del vae, te1, te2, pipe
                 elif ARCH_KIND == "flux1":
                     from diffusers import AutoencoderKL
                     from transformers import CLIPTextModel, CLIPTokenizer, T5EncoderModel, T5TokenizerFast
-                    vae = AutoencoderKL.from_pretrained(model_id, subfolder="vae", torch_dtype=torch.float32).eval()
+                    vae = AutoencoderKL.from_pretrained(model_id, subfolder="vae", torch_dtype=torch.float32).eval().to(memory_format=torch.channels_last)
                     ctok = CLIPTokenizer.from_pretrained(model_id, subfolder="tokenizer")
                     ttok = T5TokenizerFast.from_pretrained(model_id, subfolder="tokenizer_2")
                     cenc = CLIPTextModel.from_pretrained(model_id, subfolder="text_encoder", torch_dtype=torch.bfloat16).eval()
@@ -1980,16 +2267,25 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                     shift = getattr(vae.config, "shift_factor", 0.0) or 0.0
                     scale = getattr(vae.config, "scaling_factor", 0.3611)
                     with torch.no_grad():
-                        for idx, (img_path, caption, cf) in enumerate(needed, 1):
-                            pix = load_pixel_tensor(img_path, res)
+                        for img_path, caption, cf in needed:
+                            if should_stop(stop_file):
+                                stopped_early = True
+                                break
+                            try:
+                                pix = load_pixel_tensor(img_path, res).to(memory_format=torch.channels_last)
+                            except Exception as ex:
+                                skipped_bad += 1
+                                print(f"[CPU-TRAIN] WARN: skipping unreadable image {img_path.name}: {ex}", flush=True)
+                                continue
                             lat = ((vae.encode(pix).latent_dist.sample() - shift) * scale).to(torch.bfloat16)
                             ci = ctok(caption, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids
                             ti = ttok(caption, truncation=True, padding="max_length", max_length=256, return_tensors="pt").input_ids
                             pooled = cenc(ci).pooler_output.to(torch.bfloat16)
                             prompt_emb = tenc(ti)[0].to(torch.bfloat16)
-                            torch.save({"latents": lat[0], "prompt_embeds": prompt_emb[0], "pooled": pooled[0]}, cf)
-                            if idx % 10 == 0 or idx == len(needed):
-                                print(f"[CPU-TRAIN] Cached {idx}/{len(needed)} samples", flush=True)
+                            atomic_torch_save({"latents": lat[0], "prompt_embeds": prompt_emb[0], "pooled": pooled[0]}, cf)
+                            done += 1
+                            if done % 5 == 0 or (done + skipped_bad) >= len(needed):
+                                report_cache_progress()
                     del vae, cenc, tenc
                 else:
                     from diffusers import StableDiffusionPipeline
@@ -1998,24 +2294,50 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                         if is_single_file
                         else StableDiffusionPipeline.from_pretrained(model_id, torch_dtype=torch.float32)
                     )
-                    vae, tok, te = pipe.vae.eval(), pipe.tokenizer, pipe.text_encoder.eval()
+                    vae = pipe.vae.eval().to(memory_format=torch.channels_last)
+                    tok, te = pipe.tokenizer, pipe.text_encoder.eval()
                     del pipe.unet
                     gc.collect()
                     scale = getattr(vae.config, "scaling_factor", 0.18215)
                     with torch.no_grad():
-                        for idx, (img_path, caption, cf) in enumerate(needed, 1):
-                            pix = load_pixel_tensor(img_path, res)
+                        for start in range(0, len(needed), cache_batch):
+                            if should_stop(stop_file):
+                                stopped_early = True
+                                break
+                            chunk = needed[start:start + cache_batch]
+                            pix_list, caps, cfs = [], [], []
+                            for img_path, caption, cf in chunk:
+                                try:
+                                    pix_list.append(load_pixel_tensor(img_path, res))
+                                    caps.append(caption)
+                                    cfs.append(cf)
+                                except Exception as ex:
+                                    skipped_bad += 1
+                                    print(f"[CPU-TRAIN] WARN: skipping unreadable image {img_path.name}: {ex}", flush=True)
+                            if not pix_list:
+                                continue
+                            pix = torch.cat(pix_list, dim=0).to(memory_format=torch.channels_last)
                             lat = (vae.encode(pix).latent_dist.sample() * scale).to(torch.bfloat16)
-                            ids = tok(caption, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids
+                            ids = tok(caps, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids
                             emb = te(ids)[0].to(torch.bfloat16)
-                            torch.save({"latents": lat[0], "prompt_embeds": emb[0]}, cf)
-                            if idx % 10 == 0 or idx == len(needed):
-                                print(f"[CPU-TRAIN] Cached {idx}/{len(needed)} samples", flush=True)
+                            for k, cf in enumerate(cfs):
+                                atomic_torch_save({"latents": lat[k], "prompt_embeds": emb[k]}, cf)
+                            done += len(cfs)
+                            if done % max(cache_batch, 12) < cache_batch or (done + skipped_bad) >= len(needed):
+                                report_cache_progress()
                     del vae, te, pipe
 
                 gc.collect()
-                print("[CPU-TRAIN] Phase 1 Complete: VAE & text encoders unloaded from RAM.", flush=True)
-                return cache_files
+                valid_files = [cf for cf in cache_files if cf.exists() and cf.stat().st_size > 0]
+                if stopped_early:
+                    print(
+                        f"[CPU-TRAIN] GRACEFUL STOP during Phase 1 caching — preserved {len(valid_files)}/{len(cache_files)} cached .pt files on disk.",
+                        flush=True,
+                    )
+                    return valid_files, True
+
+                print(f"[CPU-TRAIN] Phase 1 Complete ({len(valid_files)} usable samples, {skipped_bad} skipped): VAE & text encoders unloaded from RAM.", flush=True)
+                return valid_files, False
 
 
             def main():
@@ -2027,25 +2349,39 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                 ap.add_argument("--epochs", type=int, default=EPOCHS)
                 ap.add_argument("--max-steps", type=int, default=0, help="Stop after N optimizer steps (0 = full epochs)")
                 ap.add_argument("--max-samples", type=int, default=0, help="Optional cap on cached samples for quick smoke tests")
+                ap.add_argument("--save-every-steps", type=int, default=DEFAULT_SAVE_EVERY_STEPS, help="Save Haven LoRA + resume checkpoint every N steps (0 = epochs only)")
+                ap.add_argument("--resume", default="auto", help="'auto' (resume from *_resume_state.pt if present), 'none', or path to .pt/.safetensors")
+                ap.add_argument("--stop-file", default="", help="Optional sentinel file path checked for graceful stop-and-save")
+                ap.add_argument("--cache-batch-size", type=int, default=0, help="Phase 1 VAE+CLIP batch size (0 = auto by RAM)")
+                ap.add_argument("--include-dupes", action="store_true", help="Do not skip exact duplicates listed in .loraforge-index.json")
                 ap.add_argument("--threads", type=int, default=0)
                 ap.add_argument("--precision", choices=["auto", "fp32", "bf16"], default="auto")
                 ap.add_argument("--grad-checkpoint", choices=["auto", "on", "off"], default="auto")
                 ap.add_argument("--no-bf16", action="store_true")
                 args = ap.parse_args()
 
+                install_stop_handlers()
+                stop_file = Path(args.stop_file) if args.stop_file else None
+
                 prec_arg = "fp32" if args.no_bf16 else args.precision
-                use_bf16, use_grad_ckpt, _ = configure_cpu_runtime(args.threads, prec_arg, args.grad_checkpoint)
+                use_bf16, use_grad_ckpt, ram_gb = configure_cpu_runtime(args.threads, prec_arg, args.grad_checkpoint)
+                cache_batch = resolve_cache_batch_size(args.cache_batch_size, ram_gb)
 
                 data_dir = Path(args.data_dir)
                 out_dir = Path(args.out_dir)
                 out_dir.mkdir(parents=True, exist_ok=True)
 
-                samples = discover_samples(data_dir, args.max_samples)
+                samples, skipped_dupes = discover_samples(data_dir, args.max_samples, include_dupes=args.include_dupes)
                 if not samples:
                     raise RuntimeError(f"No training images found under {data_dir}")
-                print(f"[CPU-TRAIN] Discovered {len(samples)} training images under {data_dir}", flush=True)
+                dupe_note = f" (skipped {skipped_dupes} exact dupes via .loraforge-index.json)" if skipped_dupes > 0 else ""
+                print(f"[CPU-TRAIN] Discovered {len(samples)} training images under {data_dir}{dupe_note}", flush=True)
 
-                cache_files = precache_dataset(samples, args.model, Path(args.cache_dir), RESOLUTION)
+                cache_files, stopped_in_cache = precache_dataset(samples, args.model, Path(args.cache_dir), RESOLUTION, cache_batch, stop_file)
+                if stopped_in_cache:
+                    return
+                if not cache_files:
+                    raise RuntimeError("No valid cached samples produced during Phase 1.")
 
                 print(f"[CPU-TRAIN] Phase 2 Train: loading {ROOT_PREFIX} backbone from {args.model}...", flush=True)
                 is_single_file = os.path.isfile(args.model) and args.model.lower().endswith(".safetensors")
@@ -2088,25 +2424,48 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                 lora_cfg = LoraConfig(r=LORA_RANK, lora_alpha=LORA_ALPHA, init_lora_weights="gaussian", target_modules=target_modules)
                 model = get_peft_model(backbone, lora_cfg)
                 trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-                print(f"[CPU-TRAIN] LoRA ready (rank={LORA_RANK}, alpha={LORA_ALPHA}, channels_last={use_channels_last}, trainable params={trainable:,})", flush=True)
+                print(
+                    f"[CPU-TRAIN] LoRA ready (rank={LORA_RANK}, alpha={LORA_ALPHA}, channels_last={use_channels_last}, "
+                    f"save_every_steps={args.save_every_steps}, trainable params={trainable:,})",
+                    flush=True,
+                )
 
                 optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=LR, weight_decay=1e-2)
                 steps_per_epoch = max(1, math.ceil(len(cache_files) / max(1, BATCH_SIZE * GRAD_ACCUM)))
                 planned_steps = args.max_steps if args.max_steps > 0 else (steps_per_epoch * args.epochs)
                 lr_sched = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda s: lr_lambda(s, max(1, planned_steps)))
 
+                start_step, start_epoch, start_batch_offset = try_resume_training(args.resume, out_dir, model, optimizer, lr_sched)
+                if args.max_steps > 0 and start_step >= args.max_steps:
+                    print(f"[CPU-TRAIN] Already reached max_steps={args.max_steps} (resumed step={start_step}). Exporting final adapter.", flush=True)
+
                 time_ids = torch.tensor([[RESOLUTION, RESOLUTION, 0, 0, RESOLUTION, RESOLUTION]], dtype=torch.float32)
                 flux_img_ids = prepare_flux_img_ids(RESOLUTION // 8, RESOLUTION // 8, torch.bfloat16 if use_bf16 else torch.float32) if ARCH_KIND == "flux1" else None
                 flux_txt_ids = torch.zeros(256, 3, dtype=torch.bfloat16 if use_bf16 else torch.float32) if ARCH_KIND == "flux1" else None
 
-                global_step = 0
+                global_step = start_step
                 micro_step = 0
                 t_start = time.perf_counter()
                 optimizer.zero_grad()
+                interrupted = False
+                last_epoch = start_epoch
+                last_next_batch = start_batch_offset
 
-                for epoch in range(args.epochs):
-                    order = torch.randperm(len(cache_files)).tolist()
-                    for batch_start in range(0, len(order), BATCH_SIZE):
+                for epoch in range(start_epoch, args.epochs):
+                    if args.max_steps > 0 and global_step >= args.max_steps:
+                        break
+                    last_epoch = epoch
+                    gen = torch.Generator()
+                    gen.manual_seed(42 + epoch)
+                    order = torch.randperm(len(cache_files), generator=gen).tolist()
+                    ep_start = start_batch_offset if epoch == start_epoch else 0
+
+                    for batch_start in range(ep_start, len(order), BATCH_SIZE):
+                        if should_stop(stop_file):
+                            interrupted = True
+                            last_next_batch = batch_start
+                            break
+
                         batch_idxs = order[batch_start:batch_start + BATCH_SIZE]
                         loaded = [torch.load(cache_files[i], map_location="cpu", weights_only=True) for i in batch_idxs]
                         latents = torch.stack([x["latents"] for x in loaded], dim=0).float()
@@ -2151,6 +2510,7 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
 
                         loss.backward()
                         micro_step += 1
+                        last_next_batch = batch_start + BATCH_SIZE
 
                         if micro_step % GRAD_ACCUM == 0 or (batch_start + BATCH_SIZE >= len(order)):
                             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -2158,30 +2518,64 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                             lr_sched.step()
                             optimizer.zero_grad()
                             global_step += 1
+                            steps_this_run = max(1, global_step - start_step)
                             elapsed = max(0.001, time.perf_counter() - t_start)
-                            sps = global_step / elapsed
+                            sps = steps_this_run / elapsed
                             eta = max(0.0, (planned_steps - global_step) / max(sps, 1e-6))
                             print(
                                 f"[CPU-TRAIN] epoch={epoch + 1}/{args.epochs} step={global_step}/{planned_steps} "
                                 f"loss={loss.item() * GRAD_ACCUM:.5f} lr={lr_sched.get_last_lr()[0]:.2e} "
-                                f"speed={sps:.3f} step/s eta={int(eta)}s",
+                                f"speed={sps:.3f} step/s eta={fmt_eta(eta)}",
                                 flush=True,
                             )
+
+                            if args.save_every_steps > 0 and (global_step % args.save_every_steps == 0) and global_step < planned_steps:
+                                next_ep = epoch + 1 if last_next_batch >= len(order) else epoch
+                                next_b = 0 if last_next_batch >= len(order) else last_next_batch
+                                ckpt = save_resume_checkpoint(model, optimizer, lr_sched, out_dir, args.model, global_step, next_ep, next_b, f"step{global_step:06d}")
+                                print(f"[CPU-TRAIN] Saved step checkpoint -> {ckpt} (+ resume state)", flush=True)
+
                             if args.max_steps > 0 and global_step >= args.max_steps:
                                 break
+                            if should_stop(stop_file):
+                                interrupted = True
+                                break
 
-                    if args.max_steps > 0 and global_step >= args.max_steps:
+                    if interrupted or (args.max_steps > 0 and global_step >= args.max_steps):
                         break
                     if SAVE_EVERY_N_EPOCHS > 0 and (epoch + 1) % SAVE_EVERY_N_EPOCHS == 0 and (epoch + 1) < args.epochs:
-                        ckpt = out_dir / f"{PROJECT_NAME}_e{epoch + 1:02d}.safetensors"
-                        export_haven_lora_safetensors(model, ckpt, ROOT_PREFIX, LORA_ALPHA, torch.float16, build_metadata(args.model, global_step))
-                        print(f"[CPU-TRAIN] Saved checkpoint: {ckpt}", flush=True)
+                        ckpt = save_resume_checkpoint(model, optimizer, lr_sched, out_dir, args.model, global_step, epoch + 1, 0, f"e{epoch + 1:02d}")
+                        print(f"[CPU-TRAIN] Saved epoch checkpoint -> {ckpt} (+ resume state)", flush=True)
+
+                if interrupted:
+                    if global_step > 0:
+                        next_ep = last_epoch + 1 if last_next_batch >= len(cache_files) else last_epoch
+                        next_b = 0 if last_next_batch >= len(cache_files) else last_next_batch
+                        ckpt = save_resume_checkpoint(model, optimizer, lr_sched, out_dir, args.model, global_step, next_ep, next_b, f"interrupted_step{global_step:06d}")
+                        print(f"[CPU-TRAIN] GRACEFUL STOP! Saved interrupted Haven LoRA -> {ckpt} (resume later with --resume auto)", flush=True)
+                    else:
+                        print("[CPU-TRAIN] GRACEFUL STOP! Stopped before step 1 completed.", flush=True)
+                    return
 
                 final_path = out_dir / f"{PROJECT_NAME}.safetensors"
                 export_haven_lora_safetensors(model, final_path, ROOT_PREFIX, LORA_ALPHA, torch.float16, build_metadata(args.model, global_step))
-                local_sidecar = Path(f"./{PROJECT_NAME}.json")
-                if local_sidecar.exists():
-                    shutil.copy2(local_sidecar, out_dir / f"{PROJECT_NAME}.json")
+                copy_haven_sidecar(out_dir, PROJECT_NAME)
+                lora_cpu = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+                atomic_torch_save(
+                    {
+                        "arch": ARCH_KIND,
+                        "rank": LORA_RANK,
+                        "alpha": LORA_ALPHA,
+                        "global_step": global_step,
+                        "epoch": args.epochs,
+                        "batch_start": 0,
+                        "lora_state": lora_cpu,
+                        "optimizer_state": optimizer.state_dict(),
+                        "scheduler_state": lr_sched.state_dict(),
+                        "latest_safetensors": str(final_path),
+                    },
+                    out_dir / f"{PROJECT_NAME}_resume_state.pt",
+                )
                 print(f"[CPU-TRAIN] DONE! Saved Haven-native SafeTensors LoRA -> {final_path}", flush=True)
 
 
@@ -2226,6 +2620,7 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
             import math
             import os
             import shutil
+            import signal
             import sys
             import time
             from pathlib import Path
@@ -2234,7 +2629,7 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
             import numpy as np
             import torch
             import torch.nn.functional as F
-            from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
+            from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
             from PIL import Image
             from safetensors.torch import save_file
             {{modelImports}}
@@ -2253,8 +2648,32 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
             WARMUP_STEPS = {{warmup}}
             LORA_RANK = {{p.NetworkDim}}
             LORA_ALPHA = {{p.NetworkAlpha}}
+            DEFAULT_SAVE_EVERY_STEPS = 50
+            STOP_REQUESTED = False
 
             {{SharedHavenLoraExportPython}}
+
+
+            def fmt_eta(seconds: float) -> str:
+                s = max(0, int(round(seconds)))
+                h, rem = divmod(s, 3600)
+                m, sec = divmod(rem, 60)
+                return f"{h:02d}:{m:02d}:{sec:02d}" if h > 0 else f"{m:02d}:{sec:02d}"
+
+
+            def _handle_stop_signal(_signum, _frame):
+                global STOP_REQUESTED
+                STOP_REQUESTED = True
+
+
+            def should_stop(stop_file: Path | None) -> bool:
+                return STOP_REQUESTED or (stop_file is not None and stop_file.exists())
+
+
+            def atomic_torch_save(obj, dest: Path) -> None:
+                tmp = dest.with_name(dest.name + ".tmp")
+                torch.save(obj, tmp)
+                os.replace(tmp, dest)
 
 
             def discover_clips(data_dir: Path, max_samples: int) -> list[tuple[Path, str]]:
@@ -2290,10 +2709,24 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                 ap.add_argument("--epochs", type=int, default=EPOCHS)
                 ap.add_argument("--max-steps", type=int, default=0)
                 ap.add_argument("--max-samples", type=int, default=0)
+                ap.add_argument("--save-every-steps", type=int, default=DEFAULT_SAVE_EVERY_STEPS)
+                ap.add_argument("--resume", default="auto")
+                ap.add_argument("--stop-file", default="")
+                ap.add_argument("--cache-batch-size", type=int, default=0)
+                ap.add_argument("--include-dupes", action="store_true")
                 ap.add_argument("--threads", type=int, default=0)
                 ap.add_argument("--precision", choices=["auto", "fp32", "bf16"], default="auto")
                 ap.add_argument("--no-bf16", action="store_true")
                 args = ap.parse_args()
+
+                for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+                    sig = getattr(signal, sig_name, None)
+                    if sig is not None:
+                        try:
+                            signal.signal(sig, _handle_stop_signal)
+                        except Exception:
+                            pass
+                stop_file = Path(args.stop_file) if args.stop_file else None
 
                 logical = os.cpu_count() or 4
                 threads = args.threads if args.threads > 0 else max(1, logical // 2)
@@ -2319,25 +2752,35 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                     sig = hashlib.sha256(f"{args.model}|{WIDTH}x{HEIGHT}x{NUM_FRAMES}|{cp.resolve()}|{cap}".encode("utf-8")).hexdigest()[:20]
                     cf = cache_dir / f"{sig}.pt"
                     cache_files.append(cf)
-                    if not cf.exists():
+                    if not (cf.exists() and cf.stat().st_size > 0):
                         needed.append((cp, cap, cf))
 
                 if needed:
-                    print(f"[CPU-VIDEO-TRAIN] Phase 1 Cache: encoding {len(needed)} video clips...", flush=True)
+                    print(f"[CPU-VIDEO-TRAIN] Phase 1 Cache: encoding {len(needed)}/{len(cache_files)} video clips...", flush=True)
                     model_id = args.model
                     tokenizer = AutoTokenizer.from_pretrained(model_id, subfolder="tokenizer")
                     {{vaeLoad.Replace("\n", "\n        ")}}
+                    t_cache = time.perf_counter()
+                    stopped_in_cache = False
                     with torch.no_grad():
                         for i, (cp, cap, cf) in enumerate(needed, 1):
+                            if should_stop(stop_file):
+                                stopped_in_cache = True
+                                break
                             vt = load_video_tensor(cp).to(torch.bfloat16)
                             lat = vae.encode(vt).latent_dist.sample().to(torch.bfloat16)
                             toks = tokenizer(cap, truncation=True, padding="max_length", max_length=256, return_tensors="pt")
                             emb = text_encoder(input_ids=toks.input_ids, attention_mask=toks.attention_mask)[0].to(torch.bfloat16)
-                            torch.save({"latents": lat[0], "prompt_embeds": emb[0]}, cf)
-                            if i % 5 == 0 or i == len(needed):
-                                print(f"[CPU-VIDEO-TRAIN] Cached {i}/{len(needed)} clips", flush=True)
+                            atomic_torch_save({"latents": lat[0], "prompt_embeds": emb[0]}, cf)
+                            if i % 2 == 0 or i == len(needed):
+                                rate = i / max(0.001, time.perf_counter() - t_cache)
+                                eta = max(0, len(needed) - i) / max(rate, 1e-6)
+                                print(f"[CPU-VIDEO-TRAIN] Cached {i}/{len(needed)} clips ({rate:.2f} clip/s | ETA {fmt_eta(eta)})", flush=True)
                     del vae, text_encoder
                     gc.collect()
+                    if stopped_in_cache:
+                        print("[CPU-VIDEO-TRAIN] GRACEFUL STOP during Phase 1 caching — cached clips preserved.", flush=True)
+                        return
 
                 print(f"[CPU-VIDEO-TRAIN] Phase 2 Train: loading 3D transformer from {args.model}...", flush=True)
                 {{ditLoad.Replace("\n", "\n    ")}}
@@ -2348,13 +2791,64 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
 
                 out_dir = Path(args.out_dir)
                 out_dir.mkdir(parents=True, exist_ok=True)
+                state_path = out_dir / f"{PROJECT_NAME}_resume_state.pt"
                 global_step = 0
+                start_epoch = 0
+                if args.resume and args.resume.lower() != "none":
+                    rpath = state_path if args.resume.lower() == "auto" else Path(args.resume)
+                    if rpath.exists() and rpath.suffix.lower() == ".pt":
+                        st = torch.load(rpath, map_location="cpu", weights_only=False)
+                        if int(st.get("rank", -1)) == LORA_RANK:
+                            set_peft_model_state_dict(model, st["lora_state"])
+                            optimizer.load_state_dict(st["optimizer_state"])
+                            global_step = int(st.get("global_step", 0))
+                            start_epoch = int(st.get("epoch", 0))
+                            print(f"[CPU-VIDEO-TRAIN] Resumed from {rpath} -> step={global_step}, epoch={start_epoch + 1}", flush=True)
+
+                def build_meta(step_n: int) -> dict:
+                    return {
+                        "modelspec.title": PROJECT_NAME,
+                        "modelspec.architecture": "{{spec.ModelSpecArch}}",
+                        "modelspec.trigger_phrase": TRIGGER_WORD,
+                        "modelspec.resolution": f"{WIDTH}x{HEIGHT}x{NUM_FRAMES}@{TARGET_FPS}fps",
+                        "ss_output_name": PROJECT_NAME,
+                        "ss_sd_model_name": args.model,
+                        "ss_base_model_version": "{{spec.HavenBaseModel}}",
+                        "ss_network_dim": str(LORA_RANK),
+                        "ss_network_alpha": str(LORA_ALPHA),
+                        "ss_steps": str(step_n),
+                        "ss_optimizer": "AdamW (Local CPU)",
+                    }
+
+                def save_vid_ckpt(tag: str, ep_num: int) -> Path:
+                    ckpt = out_dir / f"{PROJECT_NAME}_{tag}.safetensors"
+                    export_haven_lora_safetensors(model, ckpt, "diffusion_model", LORA_ALPHA, torch.bfloat16, build_meta(global_step))
+                    atomic_torch_save(
+                        {
+                            "rank": LORA_RANK,
+                            "global_step": global_step,
+                            "epoch": ep_num,
+                            "lora_state": {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()},
+                            "optimizer_state": optimizer.state_dict(),
+                            "latest_safetensors": str(ckpt),
+                        },
+                        state_path,
+                    )
+                    return ckpt
+
+                start_step = global_step
                 micro_step = 0
                 t0 = time.perf_counter()
                 optimizer.zero_grad()
+                interrupted = False
+                last_epoch = start_epoch
 
-                for epoch in range(args.epochs):
+                for epoch in range(start_epoch, args.epochs):
+                    last_epoch = epoch
                     for cf in cache_files:
+                        if should_stop(stop_file):
+                            interrupted = True
+                            break
                         item = torch.load(cf, map_location="cpu", weights_only=True)
                         latents = item["latents"].unsqueeze(0).float()
                         prompt_embeds = item["prompt_embeds"].unsqueeze(0).float()
@@ -2376,28 +2870,27 @@ def export_haven_lora_safetensors(peft_model, out_path: Path, root_prefix: str, 
                             optimizer.step()
                             optimizer.zero_grad()
                             global_step += 1
-                            sps = global_step / max(0.001, time.perf_counter() - t0)
+                            sps = max(1, global_step - start_step) / max(0.001, time.perf_counter() - t0)
                             print(f"[CPU-VIDEO-TRAIN] epoch={epoch + 1}/{args.epochs} step={global_step} loss={loss.item() * GRAD_ACCUM:.5f} speed={sps:.4f} step/s", flush=True)
+                            if args.save_every_steps > 0 and (global_step % args.save_every_steps == 0):
+                                ckpt = save_vid_ckpt(f"step{global_step:06d}", epoch)
+                                print(f"[CPU-VIDEO-TRAIN] Saved step checkpoint -> {ckpt}", flush=True)
                             if args.max_steps > 0 and global_step >= args.max_steps:
                                 break
-                    if args.max_steps > 0 and global_step >= args.max_steps:
+                            if should_stop(stop_file):
+                                interrupted = True
+                                break
+                    if interrupted or (args.max_steps > 0 and global_step >= args.max_steps):
                         break
 
-                meta = {
-                    "modelspec.title": PROJECT_NAME,
-                    "modelspec.architecture": "{{spec.ModelSpecArch}}",
-                    "modelspec.trigger_phrase": TRIGGER_WORD,
-                    "modelspec.resolution": f"{WIDTH}x{HEIGHT}x{NUM_FRAMES}@{TARGET_FPS}fps",
-                    "ss_output_name": PROJECT_NAME,
-                    "ss_sd_model_name": args.model,
-                    "ss_base_model_version": "{{spec.HavenBaseModel}}",
-                    "ss_network_dim": str(LORA_RANK),
-                    "ss_network_alpha": str(LORA_ALPHA),
-                    "ss_steps": str(global_step),
-                    "ss_optimizer": "AdamW (Local CPU)",
-                }
+                if interrupted:
+                    if global_step > 0:
+                        ckpt = save_vid_ckpt(f"interrupted_step{global_step:06d}", last_epoch)
+                        print(f"[CPU-VIDEO-TRAIN] GRACEFUL STOP! Saved interrupted Video LoRA -> {ckpt}", flush=True)
+                    return
+
                 final_path = out_dir / f"{PROJECT_NAME}.safetensors"
-                export_haven_lora_safetensors(model, final_path, "diffusion_model", LORA_ALPHA, torch.bfloat16, meta)
+                export_haven_lora_safetensors(model, final_path, "diffusion_model", LORA_ALPHA, torch.bfloat16, build_meta(global_step))
                 local_sidecar = Path(f"./{PROJECT_NAME}.json")
                 if local_sidecar.exists():
                     shutil.copy2(local_sidecar, out_dir / f"{PROJECT_NAME}.json")

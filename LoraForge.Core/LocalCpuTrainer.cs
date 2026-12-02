@@ -11,7 +11,9 @@ public sealed record LocalCpuTrainingResult
     public required string WorkDirectory { get; init; }
     public required string ScriptPath { get; init; }
     public required string ExpectedOutputSafeTensors { get; init; }
+    public string? LatestCheckpointSafeTensors { get; init; }
     public bool OutputExists { get; init; }
+    public bool StoppedGracefully { get; init; }
     public int ExitCode { get; init; }
     public TimeSpan Elapsed { get; init; }
 }
@@ -116,7 +118,7 @@ public static class LocalCpuTrainer
 
     /// <summary>
     /// Emits a LocalCpu training bundle into <paramref name="workDirectory"/> and runs CPU LoRA training
-    /// directly on the local CPU with live streaming logs and clean process-tree cancellation.
+    /// directly on the local CPU with live streaming logs, step checkpointing, auto-resume, and graceful stop-and-save.
     /// </summary>
     public static async Task<LocalCpuTrainingResult> RunTrainingAsync(
         TrainingProfile profile,
@@ -126,7 +128,11 @@ public static class LocalCpuTrainer
         int maxSamples = 0,
         int threads = 0,
         IProgress<string>? log = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int saveEverySteps = 250,
+        string resumeMode = "auto",
+        int cacheBatchSize = 0,
+        bool includeDuplicates = false)
     {
         ArgumentNullException.ThrowIfNull(profile);
         if (string.IsNullOrWhiteSpace(datasetDirectory) || !Directory.Exists(datasetDirectory))
@@ -149,13 +155,19 @@ public static class LocalCpuTrainer
         string pythonExe = await EnsureEnvironmentAsync(includeVideoDeps: isVideo, log, ct).ConfigureAwait(false);
         string scriptPath = Path.Combine(workDir, scriptName);
         string safeProject = DatasetPrepEngine.SanitizeFolderToken(cpuProfile.ProjectName);
-        string expectedOut = Path.Combine(workDir, "output", safeProject, $"{safeProject}.safetensors");
+        string outDir = Path.Combine(workDir, "output", safeProject);
+        string expectedOut = Path.Combine(outDir, $"{safeProject}.safetensors");
+        string stopFilePath = Path.Combine(workDir, ".loraforge_stop_requested");
+        try { if (File.Exists(stopFilePath)) File.Delete(stopFilePath); } catch { }
 
         var args = new List<string>
         {
             scriptPath,
             "--data-dir", dataDir,
-            "--epochs", Math.Max(1, cpuProfile.Epochs).ToString(CultureInfo.InvariantCulture)
+            "--epochs", Math.Max(1, cpuProfile.Epochs).ToString(CultureInfo.InvariantCulture),
+            "--save-every-steps", Math.Max(0, saveEverySteps).ToString(CultureInfo.InvariantCulture),
+            "--resume", string.IsNullOrWhiteSpace(resumeMode) ? "none" : resumeMode.Trim(),
+            "--stop-file", stopFilePath
         };
         if (!string.IsNullOrWhiteSpace(cpuProfile.BaseModelId))
         {
@@ -172,6 +184,15 @@ public static class LocalCpuTrainer
             args.Add("--max-samples");
             args.Add(maxSamples.ToString(CultureInfo.InvariantCulture));
         }
+        if (cacheBatchSize > 0)
+        {
+            args.Add("--cache-batch-size");
+            args.Add(cacheBatchSize.ToString(CultureInfo.InvariantCulture));
+        }
+        if (includeDuplicates)
+        {
+            args.Add("--include-dupes");
+        }
         if (threads > 0)
         {
             args.Add("--threads");
@@ -180,18 +201,122 @@ public static class LocalCpuTrainer
 
         log?.Report($"[CPU-TRAIN] Launching {scriptName} on local CPU (dataset: {dataDir})...");
         var sw = Stopwatch.StartNew();
-        int exitCode = await RunStreamingAsync(pythonExe, args, workDir, log, ct).ConfigureAwait(false);
+        int exitCode;
+        bool stoppedGracefully = false;
+        try
+        {
+            (exitCode, stoppedGracefully) = await RunTrainingProcessAsync(pythonExe, args, workDir, stopFilePath, log, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            try { if (File.Exists(stopFilePath)) File.Delete(stopFilePath); } catch { }
+        }
         sw.Stop();
 
+        string? latestCkpt = FindLatestCheckpoint(outDir, expectedOut);
         return new LocalCpuTrainingResult
         {
             WorkDirectory = workDir,
             ScriptPath = scriptPath,
             ExpectedOutputSafeTensors = expectedOut,
+            LatestCheckpointSafeTensors = latestCkpt,
             OutputExists = File.Exists(expectedOut),
+            StoppedGracefully = stoppedGracefully,
             ExitCode = exitCode,
             Elapsed = sw.Elapsed
         };
+    }
+
+    private static string? FindLatestCheckpoint(string outDir, string expectedFinal)
+    {
+        if (File.Exists(expectedFinal)) return expectedFinal;
+        if (!Directory.Exists(outDir)) return null;
+        return Directory.EnumerateFiles(outDir, "*.safetensors", SearchOption.TopDirectoryOnly)
+            .OrderByDescending(File.GetLastWriteTimeUtc)
+            .FirstOrDefault();
+    }
+
+    private static async Task<(int ExitCode, bool StoppedGracefully)> RunTrainingProcessAsync(
+        string fileName,
+        IEnumerable<string> arguments,
+        string workingDir,
+        string stopFilePath,
+        IProgress<string>? log,
+        CancellationToken ct)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = fileName,
+            WorkingDirectory = workingDir,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        psi.Environment["PYTHONUNBUFFERED"] = "1";
+        psi.Environment["HF_HUB_DISABLE_PROGRESS_BARS"] = "1";
+        psi.Environment["KMP_BLOCKTIME"] = "0";
+        psi.Environment["OMP_WAIT_POLICY"] = "PASSIVE";
+        foreach (string a in arguments)
+        {
+            psi.ArgumentList.Add(a);
+        }
+
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start '{fileName}'.");
+        bool stopSignaled = false;
+        using var cancelReg = ct.Register(() =>
+        {
+            stopSignaled = true;
+            try
+            {
+                File.WriteAllText(stopFilePath, "stop", Utf8NoBom);
+                log?.Report("[CPU-TRAIN] Stop requested — waiting for current step to finish and save Haven checkpoint...");
+            }
+            catch
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            }
+        });
+
+        async Task PumpAsync(StreamReader reader, string prefix)
+        {
+            while (true)
+            {
+                string? line = await reader.ReadLineAsync(CancellationToken.None).ConfigureAwait(false);
+                if (line is null) break;
+                if (!string.IsNullOrWhiteSpace(line))
+                {
+                    log?.Report(string.IsNullOrEmpty(prefix) ? line : $"{prefix}{line}");
+                }
+            }
+        }
+
+        var tOut = PumpAsync(proc.StandardOutput, "");
+        var tErr = PumpAsync(proc.StandardError, "[stderr] ");
+
+        try
+        {
+            await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            using var graceCts = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+            try
+            {
+                await proc.WaitForExitAsync(graceCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                log?.Report("[CPU-TRAIN] Graceful stop timed out after 90s — terminating process tree.");
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                await proc.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+
+        await Task.WhenAll(tOut, tErr).ConfigureAwait(false);
+        return (proc.ExitCode, stopSignaled && proc.ExitCode == 0);
     }
 
     private static async Task<int> RunStreamingAsync(

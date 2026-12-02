@@ -1203,8 +1203,17 @@ public static class TestRunner
                 $"LocalCpu {arch} must export Haven-native SafeTensors");
             Assert(!plan.EmittedFiles[pyKey].Contains("converted[stem + \".alpha\"] = alpha_scalar"),
                 $"LocalCpu {arch} must allocate an independent .alpha tensor per layer to avoid SafeTensors shared-memory errors");
+            Assert(plan.EmittedFiles[pyKey].Contains("--save-every-steps") && plan.EmittedFiles[pyKey].Contains("--resume") && plan.EmittedFiles[pyKey].Contains("--stop-file"),
+                $"LocalCpu {arch} must support step-based checkpointing, auto-resume, and graceful stop-file");
+            Assert(plan.EmittedFiles[pyKey].Contains("atomic_torch_save") && plan.EmittedFiles[pyKey].Contains("fmt_eta"),
+                $"LocalCpu {arch} must use atomic .pt writes and formatted ETA telemetry");
             Assert(plan.EmittedFiles[pyKey].Contains("torch.amp.autocast(\"cpu\""),
                 $"LocalCpu {arch} must use CPU bf16 autocast");
+            if (!isVid)
+            {
+                Assert(plan.EmittedFiles[pyKey].Contains("load_index_duplicate_set") && plan.EmittedFiles[pyKey].Contains("resolve_cache_batch_size"),
+                    $"LocalCpu {arch} should skip .loraforge-index.json exact dupes and auto-size Phase 1 cache batches");
+            }
             if (!isVid && arch != BaseModelArch.Flux1)
             {
                 Assert(plan.EmittedFiles[pyKey].Contains("from_single_file"),
