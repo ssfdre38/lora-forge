@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/lora-forge.svg" alt="LoRA Forge Icon" width="76" height="76" />
+</p>
+
 # LoRA Forge
 
 [![License](https://img.shields.io/badge/License-AGPLv3%20%7C%20Commercial%20%7C%20Resell-purple.svg)](#license)

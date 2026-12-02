@@ -8,10 +8,13 @@
     <AssemblyName>lora-forge</AssemblyName>
     <RootNamespace>LoraForge.Core</RootNamespace>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationIcon>..\assets\lora-forge.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>
     <EmbeddedResource Include="WebUi\index.html" LogicalName="LoraForge.Core.WebUi.index.html" />
+    <EmbeddedResource Include="..\assets\lora-forge.svg" LogicalName="LoraForge.Core.WebUi.lora-forge.svg" />
+    <EmbeddedResource Include="..\assets\lora-forge.ico" LogicalName="LoraForge.Core.WebUi.lora-forge.ico" />
   </ItemGroup>
 
 </Project>

@@ -1551,6 +1551,19 @@ public static class TestRunner
             Assert(html.Contains("LoRA Forge") && html.Contains("Headless Web Studio") && html.Contains("AGPLv3") && html.Contains("/api/jobs/train-cpu"),
                 "Embedded Web UI HTML missing expected LoRA Forge workbench markers");
 
+            // 1b. Public embedded SVG & ICO favicons
+            var svgResp = await http.GetAsync("/favicon.svg");
+            Assert(svgResp.StatusCode == HttpStatusCode.OK && svgResp.Content.Headers.ContentType?.MediaType == "image/svg+xml",
+                $"Expected 200 image/svg+xml for /favicon.svg, got {svgResp.StatusCode}");
+            Assert((await svgResp.Content.ReadAsStringAsync()).Contains("<svg"), "Expected valid SVG body from /favicon.svg");
+
+            var icoResp = await http.GetAsync("/favicon.ico");
+            Assert(icoResp.StatusCode == HttpStatusCode.OK && icoResp.Content.Headers.ContentType?.MediaType == "image/x-icon",
+                $"Expected 200 image/x-icon for /favicon.ico, got {icoResp.StatusCode}");
+            byte[] icoBytes = await icoResp.Content.ReadAsByteArrayAsync();
+            Assert(icoBytes.Length > 22 && icoBytes[0] == 0 && icoBytes[1] == 0 && icoBytes[2] == 1 && icoBytes[3] == 0,
+                "Expected valid multi-size ICO header from /favicon.ico");
+
             // 2. /api/health reports web_ui=true and auth_required=true
             using (var hDoc = JsonDocument.Parse(await http.GetStringAsync("/api/health")))
             {

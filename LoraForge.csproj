@@ -11,6 +11,7 @@
     <EnableDefaultItems>false</EnableDefaultItems>
     <AssemblyName>LoraForge.Launcher</AssemblyName>
     <RootNamespace>LoraForge.Launcher</RootNamespace>
+    <ApplicationIcon Condition="'$(OS)' == 'Windows_NT'">assets\lora-forge.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>

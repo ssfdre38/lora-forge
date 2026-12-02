@@ -869,7 +869,7 @@ public static class Program
     private static void PrintVersion()
     {
         var asm = typeof(Program).Assembly;
-        string ver = asm.GetName().Version?.ToString(3) ?? "0.4.0";
+        string ver = asm.GetName().Version?.ToString(3) ?? "0.4.1";
         Console.WriteLine($"LoRA Forge v{ver}");
         Console.WriteLine("Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.");
         Console.WriteLine("License: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial (run --license for details)");

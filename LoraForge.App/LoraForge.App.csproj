@@ -12,6 +12,12 @@
     <UseWPF>true</UseWPF>
     <AssemblyName>LoraForge</AssemblyName>
     <RootNamespace>LoraForge.App</RootNamespace>
+    <ApplicationIcon>..\assets\lora-forge.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="..\assets\lora-forge.ico" Link="Assets\lora-forge.ico" />
+    <Resource Include="..\assets\lora-forge-256.png" Link="Assets\lora-forge-256.png" />
+  </ItemGroup>
 
 </Project>

@@ -57,6 +57,8 @@ public sealed class LoraForgeApiServer : IDisposable
         @"Sample preview\b[^\r\n]*->\s*([^\r\n]+\.png)\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Lazy<byte[]> EmbeddedWebUiBytes = new(LoadEmbeddedWebUi);
+    private static readonly Lazy<byte[]> EmbeddedFaviconSvgBytes = new(() => LoadEmbeddedResource("LoraForge.Core.WebUi.lora-forge.svg"));
+    private static readonly Lazy<byte[]> EmbeddedFaviconIcoBytes = new(() => LoadEmbeddedResource("LoraForge.Core.WebUi.lora-forge.ico"));
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         WriteIndented = true,
@@ -276,10 +278,20 @@ public sealed class LoraForgeApiServer : IDisposable
         string method = req.Method;
         string path = req.Path;
 
-        // Public embedded dark Web UI (shell only — API calls still enforce Bearer auth when configured)
+        // Public embedded dark Web UI & icons (shell only — API calls still enforce Bearer auth when configured)
         if (method == "GET" && path is "/" or "/index.html")
         {
             await WriteWebUiHtmlAsync(stream, ct).ConfigureAwait(false);
+            return;
+        }
+        if (method == "GET" && path == "/favicon.svg" && EmbeddedFaviconSvgBytes.Value.Length > 0)
+        {
+            await WriteRawResponseAsync(stream, 200, "image/svg+xml; charset=utf-8", EmbeddedFaviconSvgBytes.Value, null, ct).ConfigureAwait(false);
+            return;
+        }
+        if (method == "GET" && path == "/favicon.ico" && EmbeddedFaviconIcoBytes.Value.Length > 0)
+        {
+            await WriteRawResponseAsync(stream, 200, "image/x-icon", EmbeddedFaviconIcoBytes.Value, null, ct).ConfigureAwait(false);
             return;
         }
 
@@ -500,7 +512,7 @@ public sealed class LoraForgeApiServer : IDisposable
 
     private object BuildHealthPayload()
     {
-        string ver = typeof(LoraForgeApiServer).Assembly.GetName().Version?.ToString(3) ?? "0.4.0";
+        string ver = typeof(LoraForgeApiServer).Assembly.GetName().Version?.ToString(3) ?? "0.4.1";
         int active = _jobs.Values.Count(j => j.Status is "queued" or "running" or "stopping");
         return new
         {
@@ -524,17 +536,24 @@ public sealed class LoraForgeApiServer : IDisposable
         };
     }
 
-    private static byte[] LoadEmbeddedWebUi()
+    private static byte[] LoadEmbeddedResource(string logicalName)
     {
         Assembly asm = typeof(LoraForgeApiServer).Assembly;
-        using Stream? stream = asm.GetManifestResourceStream("LoraForge.Core.WebUi.index.html");
-        if (stream is null)
-        {
-            return Encoding.UTF8.GetBytes("<!doctype html><html><body><h1>LoRA Forge API</h1><p>Embedded Web UI resource not found. Use /api/health.</p></body></html>");
-        }
+        using Stream? stream = asm.GetManifestResourceStream(logicalName);
+        if (stream is null) return Array.Empty<byte>();
         using var ms = new MemoryStream();
         stream.CopyTo(ms);
         return ms.ToArray();
+    }
+
+    private static byte[] LoadEmbeddedWebUi()
+    {
+        byte[] bytes = LoadEmbeddedResource("LoraForge.Core.WebUi.index.html");
+        if (bytes.Length == 0)
+        {
+            return Encoding.UTF8.GetBytes("<!doctype html><html><body><h1>LoRA Forge API</h1><p>Embedded Web UI resource not found. Use /api/health.</p></body></html>");
+        }
+        return bytes;
     }
 
     private static Task WriteWebUiHtmlAsync(Stream stream, CancellationToken ct)

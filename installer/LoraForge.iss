@@ -3,10 +3,10 @@
 ;
 ; LoRA Forge Windows Installer (Inno Setup 6)
 ; Build via CI or locally:
-;   iscc /DAppVersion=0.4.0 /DStageDir=path\to\staged /DOutDir=path\to\out installer\LoraForge.iss
+;   iscc /DAppVersion=0.4.1 /DStageDir=path\to\staged /DOutDir=path\to\out installer\LoraForge.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.4.0"
+  #define AppVersion "0.4.1"
 #endif
 #ifndef StageDir
   #define StageDir "..\dist\win-x64"
@@ -39,6 +39,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ChangesEnvironment=yes
 ChangesAssociations=yes
+SetupIconFile=..\assets\lora-forge.ico
 UninstallDisplayIcon={app}\LoraForge.exe
 
 [Languages]

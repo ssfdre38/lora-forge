@@ -1,0 +1,188 @@
+<!-- Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved. -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <!-- Obsidian Hex Background -->
+    <linearGradient id="hexBg" x1="80" y1="40" x2="432" y2="472" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1B2236"/>
+      <stop offset="52%" stop-color="#0F131E"/>
+      <stop offset="100%" stop-color="#090B12"/>
+    </linearGradient>
+
+    <!-- Violet -> Cyan Outer Rim -->
+    <linearGradient id="hexRim" x1="64" y1="64" x2="448" y2="448" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A78BFA"/>
+      <stop offset="48%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+
+    <!-- Inner Forge Ambient Glow -->
+    <radialGradient id="forgeGlow" cx="262" cy="212" r="170" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.34"/>
+      <stop offset="45%" stop-color="#8B5CF6" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0F131E" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Anvil Top Striking Face (lit by neural spark) -->
+    <linearGradient id="anvilTop" x1="150" y1="252" x2="386" y2="294" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C4B5FD"/>
+      <stop offset="45%" stop-color="#E0F2FE"/>
+      <stop offset="100%" stop-color="#67E8F9"/>
+    </linearGradient>
+
+    <!-- Anvil Body Metallic Violet-Slate -->
+    <linearGradient id="anvilBody" x1="256" y1="266" x2="256" y2="408" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B5CF6"/>
+      <stop offset="42%" stop-color="#5B3CC4"/>
+      <stop offset="100%" stop-color="#2A2352"/>
+    </linearGradient>
+
+    <!-- Anvil Shadow / Depth Facet -->
+    <linearGradient id="anvilBase" x1="168" y1="364" x2="368" y2="408" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4C359E"/>
+      <stop offset="55%" stop-color="#312466"/>
+      <stop offset="100%" stop-color="#1E2942"/>
+    </linearGradient>
+
+    <!-- Neural Spark Left & Right Facets -->
+    <linearGradient id="sparkLeft" x1="262" y1="88" x2="210" y2="238" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="45%" stop-color="#A5F3FC"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <linearGradient id="sparkRight" x1="262" y1="88" x2="322" y2="238" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ECFEFF"/>
+      <stop offset="50%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+
+    <!-- Soft Glow Filter for Spark -->
+    <filter id="glow" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="10" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Outer Rounded Pointy-Top Hexagon Medallion -->
+  <path d="M 234 31
+           Q 256 18 278 31
+           L 434 121
+           Q 456 134 456 160
+           L 456 352
+           Q 456 378 434 391
+           L 278 481
+           Q 256 494 234 481
+           L 78 391
+           Q 56 378 56 352
+           L 56 160
+           Q 56 134 78 121 Z"
+        fill="url(#hexBg)"
+        stroke="url(#hexRim)"
+        stroke-width="20"
+        stroke-linejoin="round"/>
+
+  <!-- Subtle Inner Bevel Highlight -->
+  <path d="M 238 50
+           Q 256 40 274 50
+           L 418 133
+           Q 436 144 436 164
+           L 436 348
+           Q 436 368 418 379
+           L 274 462
+           Q 256 472 238 462
+           L 94 379
+           Q 76 368 76 348
+           L 76 164
+           Q 76 144 94 133 Z"
+        fill="url(#forgeGlow)"
+        stroke="#FFFFFF"
+        stroke-opacity="0.10"
+        stroke-width="3"/>
+
+  <!-- Subtle Low-Rank Orbit / Matrix Arc Accent -->
+  <path d="M 134 232 A 132 132 0 0 1 390 232"
+        stroke="#22D3EE"
+        stroke-opacity="0.18"
+        stroke-width="4"
+        stroke-linecap="round"/>
+
+  <!-- Forged Anvil Silhouette (Bold, High-Contrast for 16px-256px) -->
+  <!-- Anvil Waist & Horn Body -->
+  <path d="M 104 268
+           C 122 262 152 256 184 256
+           L 382 256
+           C 394 256 402 264 402 276
+           L 396 296
+           C 393 306 384 312 372 312
+           L 334 312
+           C 326 328 332 348 346 362
+           L 360 362
+           C 368 362 374 368 374 376
+           L 374 394
+           C 374 401 368 406 360 406
+           L 172 406
+           C 164 406 158 401 158 394
+           L 158 376
+           C 158 368 164 362 172 362
+           L 186 362
+           C 202 348 208 326 198 310
+           C 162 308 128 294 102 280
+           C 96 277 97 270 104 268 Z"
+        fill="url(#anvilBody)"
+        stroke="#A78BFA"
+        stroke-opacity="0.45"
+        stroke-width="3"/>
+
+  <!-- Anvil Stepped Foot Depth Strip -->
+  <path d="M 170 364
+           L 362 364
+           C 368 364 372 369 372 375
+           L 372 394
+           C 372 400 368 404 362 404
+           L 170 404
+           C 164 404 160 400 160 394
+           L 160 375
+           C 160 369 164 364 170 364 Z"
+        fill="url(#anvilBase)"/>
+
+  <!-- Anvil Top Striking Face Reflection Highlight -->
+  <path d="M 110 270
+           C 134 261 162 256 188 256
+           L 382 256
+           C 392 256 399 262 400 272
+           L 398 278
+           L 182 278
+           C 152 278 128 276 110 270 Z"
+        fill="url(#anvilTop)"/>
+
+  <!-- Subtle Cyan Strike Glow Along Anvil Face -->
+  <ellipse cx="264" cy="257" rx="76" ry="7" fill="#67E8F9" fill-opacity="0.65" filter="url(#glow)"/>
+
+  <!-- Glowing Neural LoRA Prism Spark (4-Point Faceted Star) -->
+  <g filter="url(#glow)">
+    <!-- Left Facet -->
+    <path d="M 264 88
+             L 234 156
+             L 178 176
+             L 234 196
+             L 264 244 Z"
+          fill="url(#sparkLeft)"/>
+    <!-- Right Facet -->
+    <path d="M 264 88
+             L 294 156
+             L 350 176
+             L 294 196
+             L 264 244 Z"
+          fill="url(#sparkRight)"/>
+    <!-- Pure Hot Inner Diamond Core -->
+    <path d="M 264 134 L 284 176 L 264 210 L 244 176 Z" fill="#FFFFFF" fill-opacity="0.92"/>
+  </g>
+
+  <!-- Forged Ember Sparks (Low-Rank Diamond Nodes) -->
+  <path d="M 164 128 L 176 144 L 164 160 L 152 144 Z" fill="#A78BFA" filter="url(#glow)"/>
+  <path d="M 366 118 L 380 136 L 366 154 L 352 136 Z" fill="#22D3EE" filter="url(#glow)"/>
+  <path d="M 382 192 L 391 203 L 382 214 L 373 203 Z" fill="#10B981" fill-opacity="0.92"/>
+</svg>

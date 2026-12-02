@@ -8,6 +8,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LoRA Forge — Headless Web Studio</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" href="/favicon.ico" sizes="any">
 <style>
 :root {
   --bg: #0B0D14;
@@ -42,7 +44,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: 
   display: flex; align-items: center; justify-content: space-between; padding: 0 16px; gap: 12px;
 }
 .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14px; }
-.brand-hex { color: var(--violet); font-size: 18px; line-height: 1; }
+.brand-logo { width: 22px; height: 22px; display: block; flex-shrink: 0; }
 .brand-sub { color: var(--dim); font-weight: 400; font-size: 12px; }
 .top-actions { display: flex; align-items: center; gap: 10px; }
 .pill {
@@ -213,7 +215,7 @@ tr:hover td { background: #1E2638; }
   <!-- TOPBAR -->
   <header class="topbar">
     <div class="brand">
-      <span class="brand-hex">&#x2B21;</span>
+      <img class="brand-logo" src="/favicon.svg" alt="LoRA Forge" width="22" height="22">
       <span>LoRA Forge</span>
       <span class="brand-sub">— Headless Web Studio (Local CPU / CUDA / Cloud TPU • Haven Ready)</span>
     </div>
