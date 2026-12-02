@@ -637,6 +637,14 @@
                     </StackPanel>
 
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" WindowChrome.IsHitTestVisibleInChrome="True">
+                        <Button x:Name="WebServerBtn" Style="{StaticResource SecondaryBtn}" Padding="10,4" Margin="0,7,10,7" FontSize="11.5"
+                                ToolTip="Configure custom bind IP (LAN / VPN), port, and Bearer API key for the embedded Headless Web Studio &amp; REST API"
+                                Click="OpenWebServerModal_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Ellipse x:Name="WebServerDot" Width="7" Height="7" Fill="#64748B" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                <TextBlock x:Name="WebServerBtnLabel" Text="Web UI Server" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
                         <Button Style="{StaticResource TitleBarBtn}" ToolTip="Minimize" Click="Minimize_Click">
                             <Path Data="M 0,5 L 10,5" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.3"/>
                         </Button>
@@ -664,7 +672,7 @@
                 <Border Grid.Column="0" Background="#10141D" BorderBrush="#262C3A" BorderThickness="0,0,1,0">
                     <DockPanel>
                         <TextBlock DockPanel.Dock="Bottom" Margin="16,8,14,12" FontSize="10" Foreground="#64748B" TextWrapping="Wrap"
-                                   Text="v0.3.0 • © 2026 Daniel Elliott / Barrer Software&#x0a;AGPLv3 | Commercial | Resell"
+                                   Text="v0.4.0 • © 2026 Daniel Elliott / Barrer Software&#x0a;AGPLv3 | Commercial | Resell"
                                    ToolTip="Multi-licensed under GNU AGPLv3, Commercial License, and Resell License (https://github.com/ssfdre38/lora-forge). Your datasets &amp; trained LoRA weights remain 100% yours."/>
 
                         <ScrollViewer VerticalScrollBarVisibility="Auto">
@@ -1645,6 +1653,63 @@
                     <TextBlock x:Name="StatusText" Text="Ready — Drop a dataset folder, .safetensors adapter, or .loraforge.json project anywhere." FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
                 </DockPanel>
             </Border>
+
+            <!-- HEADLESS WEB UI & SERVER NETWORK SETTINGS OVERLAY -->
+            <Grid x:Name="WebServerModal" Grid.RowSpan="3" Background="#B0000000" Visibility="Collapsed" Panel.ZIndex="100">
+                <Border Width="540" VerticalAlignment="Center" HorizontalAlignment="Center"
+                        Background="#141923" BorderBrush="#3E4B63" BorderThickness="1" CornerRadius="10" Padding="20">
+                    <StackPanel>
+                        <DockPanel Margin="0,0,0,10">
+                            <TextBlock Text="HEADLESS WEB STUDIO &amp; API SERVER" FontSize="12" FontWeight="Bold" Foreground="#06B6D4" VerticalAlignment="Center"/>
+                            <Button DockPanel.Dock="Right" HorizontalAlignment="Right" Content="&#x2715;" Style="{StaticResource SecondaryBtn}" Padding="8,3" FontSize="11" Click="CloseWebServerModal_Click"/>
+                        </DockPanel>
+
+                        <TextBlock Text="Bind to localhost (127.0.0.1), a specific VPN/LAN IP (e.g. NetBird / Tailscale / WireGuard), or 0.0.0.0 on any free port. Settings save to server.json and apply automatically to CLI 'lora-forge serve' and Start Menu shortcuts."
+                                   Foreground="#94A3B8" FontSize="11.5" TextWrapping="Wrap" Margin="0,0,0,12"/>
+
+                        <TextBlock Text="Detected Local / LAN / VPN Interfaces (click to populate Bind IP)" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,4"/>
+                        <ComboBox x:Name="SrvInterfaceBox" SelectionChanged="SrvInterface_Changed" Margin="0,0,0,10"/>
+
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="110"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                <TextBlock Text="Bind IP Address" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,3"/>
+                                <TextBox x:Name="SrvHostBox" Text="127.0.0.1" Tag="127.0.0.1, LAN/VPN IP, or 0.0.0.0"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="1">
+                                <TextBlock Text="Port (1–65535)" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,3"/>
+                                <TextBox x:Name="SrvPortBox" Text="7865" Tag="7865"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <TextBlock Text="Bearer API Key (required for LAN / VPN / 0.0.0.0 binds; optional on 127.0.0.1)" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,3"/>
+                        <Grid Margin="0,0,0,12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="SrvApiKeyBox" Grid.Column="0" Tag="Leave blank for loopback-only, or click Generate Key" Margin="0,0,8,0" FontFamily="Consolas" FontSize="11.5"/>
+                            <Button Grid.Column="1" Content="Generate Key" Style="{StaticResource SecondaryBtn}" Padding="10,6" Click="GenerateSrvKey_Click"/>
+                        </Grid>
+
+                        <TextBox x:Name="SrvStatusBox" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" Height="86"
+                                 VerticalScrollBarVisibility="Auto" Background="#0F131C" FontFamily="Consolas" FontSize="11.5" Margin="0,0,0,12"
+                                 Text="Server is stopped. Save settings or click Start Server to launch the browser Web UI."/>
+
+                        <DockPanel>
+                            <StackPanel Orientation="Horizontal">
+                                <Button x:Name="SrvStartStopBtn" Content="Start Server" Style="{StaticResource PrimaryBtn}" Margin="0,0,8,0" Click="ToggleWebServer_Click"/>
+                                <Button x:Name="SrvOpenBrowserBtn" Content="Open Web UI" Style="{StaticResource SecondaryBtn}" IsEnabled="False" Margin="0,0,8,0" Click="OpenWebUiBrowser_Click"/>
+                                <Button Content="Save server.json" Style="{StaticResource SecondaryBtn}" Click="SaveWebServerConfig_Click"/>
+                            </StackPanel>
+                            <Button DockPanel.Dock="Right" HorizontalAlignment="Right" Content="Done" Style="{StaticResource SecondaryBtn}" Click="CloseWebServerModal_Click"/>
+                        </DockPanel>
+                    </StackPanel>
+                </Border>
+            </Grid>
         </Grid>
     </Border>
 </Window>

@@ -44,6 +44,8 @@ public partial class MainWindow : Window
     private byte[]? _lastSmokePngBytes;
     private string? _lastTrainedOutputPath;
     private string? _lastTrainedSamplePath;
+    private LoraForgeApiServer? _embeddedWebServer;
+    private IReadOnlyList<BindableAddressInfo> _detectedInterfaces = Array.Empty<BindableAddressInfo>();
     private bool _isTrainingActive;
     private bool _restoreOnDrag;
     private bool _isLoaded;
@@ -271,7 +273,189 @@ public partial class MainWindow : Window
     private void Close_Click(object sender, RoutedEventArgs e)
     {
         _activeCts?.Cancel();
+        try { _embeddedWebServer?.Dispose(); } catch { }
+        _embeddedWebServer = null;
         Close();
+    }
+
+    // ==================== HEADLESS WEB UI / SERVER SETTINGS ====================
+
+    private void OpenWebServerModal_Click(object sender, RoutedEventArgs e)
+    {
+        _detectedInterfaces = ServerConfigStore.EnumerateBindableAddresses();
+        SrvInterfaceBox.ItemsSource = _detectedInterfaces.Select(a => a.Label).ToList();
+
+        LoraForgeServerConfig cfg = ServerConfigStore.ResolveEffective();
+        if (_embeddedWebServer is { IsRunning: true })
+        {
+            SrvHostBox.Text = _embeddedWebServer.BindHost;
+            SrvPortBox.Text = _embeddedWebServer.BoundPort.ToString(CultureInfo.InvariantCulture);
+            UpdateWebServerUiState();
+        }
+        else
+        {
+            SrvHostBox.Text = cfg.Host;
+            SrvPortBox.Text = cfg.Port.ToString(CultureInfo.InvariantCulture);
+            SrvApiKeyBox.Text = cfg.ApiKey ?? string.Empty;
+            SrvStatusBox.Text = $"Stopped.\nConfig file: {ServerConfigStore.GetDefaultConfigPath()}";
+        }
+
+        int matchIdx = -1;
+        for (int i = 0; i < _detectedInterfaces.Count; i++)
+        {
+            if (_detectedInterfaces[i].Address.Equals(SrvHostBox.Text.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                matchIdx = i;
+                break;
+            }
+        }
+        SrvInterfaceBox.SelectedIndex = matchIdx;
+        WebServerModal.Visibility = Visibility.Visible;
+    }
+
+    private void CloseWebServerModal_Click(object sender, RoutedEventArgs e) =>
+        WebServerModal.Visibility = Visibility.Collapsed;
+
+    private void SrvInterface_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        int idx = SrvInterfaceBox.SelectedIndex;
+        if (idx >= 0 && idx < _detectedInterfaces.Count)
+        {
+            SrvHostBox.Text = _detectedInterfaces[idx].Address;
+            if (!ServerConfigStore.IsLoopbackHost(_detectedInterfaces[idx].Address) && string.IsNullOrWhiteSpace(SrvApiKeyBox.Text))
+            {
+                SrvApiKeyBox.Text = ServerConfigStore.GenerateSecureApiKey();
+            }
+        }
+    }
+
+    private void GenerateSrvKey_Click(object sender, RoutedEventArgs e)
+    {
+        SrvApiKeyBox.Text = ServerConfigStore.GenerateSecureApiKey();
+        StatusText.Text = "Generated a fresh 256-bit Bearer API key.";
+    }
+
+    private LoraForgeServerConfig ReadWebServerConfigFromUi()
+    {
+        string host = string.IsNullOrWhiteSpace(SrvHostBox.Text) ? "127.0.0.1" : SrvHostBox.Text.Trim();
+        _ = ServerConfigStore.ResolveBindAddress(host);
+        if (!int.TryParse(SrvPortBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int port) || port is < 1 or > 65535)
+        {
+            throw new ArgumentException("Port must be a number between 1 and 65535.");
+        }
+        string? apiKey = string.IsNullOrWhiteSpace(SrvApiKeyBox.Text) ? null : SrvApiKeyBox.Text.Trim();
+        return new LoraForgeServerConfig
+        {
+            Host = host,
+            Port = port,
+            ApiKey = apiKey
+        };
+    }
+
+    private void SaveWebServerConfig_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            LoraForgeServerConfig cfg = ReadWebServerConfigFromUi();
+            if (!ServerConfigStore.IsLoopbackHost(cfg.Host) && string.IsNullOrWhiteSpace(cfg.ApiKey))
+            {
+                throw new InvalidOperationException($"Binding non-loopback address '{cfg.Host}' requires a Bearer API key. Click 'Generate Key' first.");
+            }
+            string path = ServerConfigStore.Save(cfg);
+            SrvStatusBox.Text = $"Saved network settings ({cfg.Host}:{cfg.Port}) -> {path}";
+            StatusText.Text = $"Saved Web UI server settings ({cfg.Host}:{cfg.Port}).";
+        }
+        catch (Exception ex)
+        {
+            SrvStatusBox.Text = $"Config error: {ex.Message}";
+        }
+    }
+
+    private async void ToggleWebServer_Click(object sender, RoutedEventArgs e)
+    {
+        if (_embeddedWebServer is { IsRunning: true })
+        {
+            SrvStartStopBtn.IsEnabled = false;
+            try
+            {
+                await _embeddedWebServer.StopAsync();
+                _embeddedWebServer.Dispose();
+                _embeddedWebServer = null;
+                UpdateWebServerUiState();
+                SrvStatusBox.Text = "Headless Web Studio server stopped.";
+                StatusText.Text = "Headless Web Studio server stopped.";
+            }
+            finally
+            {
+                SrvStartStopBtn.IsEnabled = true;
+            }
+            return;
+        }
+
+        try
+        {
+            LoraForgeServerConfig cfg = ReadWebServerConfigFromUi();
+            if (!ServerConfigStore.IsLoopbackHost(cfg.Host) && string.IsNullOrWhiteSpace(cfg.ApiKey))
+            {
+                throw new InvalidOperationException($"Binding non-loopback address '{cfg.Host}' requires a Bearer API key. Click 'Generate Key' first.");
+            }
+            ServerConfigStore.Save(cfg);
+
+            var srv = new LoraForgeApiServer(new LoraForgeApiServerOptions
+            {
+                Host = cfg.Host,
+                Port = cfg.Port,
+                ApiKey = cfg.ApiKey
+            });
+            srv.Start();
+            _embeddedWebServer = srv;
+            UpdateWebServerUiState();
+            StatusText.Text = $"Headless Web Studio live at {srv.BaseUrl}/";
+        }
+        catch (Exception ex)
+        {
+            SrvStatusBox.Text = $"Failed to start server:\n{ex.Message}";
+            StatusText.Text = $"Web UI server error: {ex.Message}";
+        }
+    }
+
+    private void UpdateWebServerUiState()
+    {
+        bool live = _embeddedWebServer is { IsRunning: true };
+        WebServerDot.Fill = new SolidColorBrush(live ? Color.FromRgb(16, 185, 129) : Color.FromRgb(100, 116, 139));
+        WebServerBtnLabel.Text = live ? $"Web UI :{_embeddedWebServer!.BoundPort}" : "Web UI Server";
+        SrvStartStopBtn.Content = live ? "Stop Server" : "Start Server";
+        SrvOpenBrowserBtn.IsEnabled = live;
+        SrvHostBox.IsEnabled = !live;
+        SrvPortBox.IsEnabled = !live;
+        SrvInterfaceBox.IsEnabled = !live;
+        if (live)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine($"ONLINE ({_embeddedWebServer!.BindHost}:{_embeddedWebServer.BoundPort})");
+            foreach (string url in _embeddedWebServer.GetReachableUrls())
+            {
+                sb.AppendLine($"  {url}");
+            }
+            SrvStatusBox.Text = sb.ToString().TrimEnd();
+        }
+    }
+
+    private void OpenWebUiBrowser_Click(object sender, RoutedEventArgs e)
+    {
+        if (_embeddedWebServer is not { IsRunning: true }) return;
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = $"{_embeddedWebServer.BaseUrl}/",
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"Could not open browser: {ex.Message}";
+        }
     }
 
     private void CancelActiveOp_Click(object sender, RoutedEventArgs e)

@@ -59,6 +59,7 @@ public static class TestRunner
             Test("ApiServerRestAuthAndSseStreaming", () => TestApiServerRestAuthAndSseAsync(tempRoot).GetAwaiter().GetResult());
             Test("CheckpointSamplingAndV02Metadata", TestCheckpointSamplingAndV02Metadata);
             Test("EmbeddedWebUiAndHeadlessEndpointsV03", () => TestEmbeddedWebUiAndHeadlessEndpointsAsync(tempRoot).GetAwaiter().GetResult());
+            Test("ServerConfigAndCustomBindAddressV04", () => TestServerConfigAndCustomBindAddressAsync(tempRoot).GetAwaiter().GetResult());
         }
         finally
         {
@@ -1590,6 +1591,129 @@ public static class TestRunner
 
             var sampleResp = await http.GetAsync($"/api/jobs/{vidJobId}/sample");
             Assert(sampleResp.StatusCode == HttpStatusCode.NotFound, $"Expected 404 when no sample exists, got {sampleResp.StatusCode}");
+        }
+        finally
+        {
+            await server.StopAsync();
+        }
+    }
+
+    private static async Task TestServerConfigAndCustomBindAddressAsync(string root)
+    {
+        // 1. Assembly version bumped to 0.4+
+        Version? ver = typeof(ServerConfigStore).Assembly.GetName().Version;
+        Assert(ver is not null && ver.Major == 0 && ver.Minor >= 4, $"Expected v0.4+, got {ver}");
+
+        // 2. CSPRNG API key generation & loopback host checks
+        string key1 = ServerConfigStore.GenerateSecureApiKey();
+        string key2 = ServerConfigStore.GenerateSecureApiKey();
+        Assert(key1.Length >= 40 && key1 != key2, "GenerateSecureApiKey should return unique >=40 char URL-safe secrets");
+        Assert(ServerConfigStore.IsLoopbackHost("127.0.0.1") && ServerConfigStore.IsLoopbackHost("localhost") && ServerConfigStore.IsLoopbackHost("::1"),
+            "Expected loopback hosts to be recognized as loopback");
+        Assert(!ServerConfigStore.IsLoopbackHost("0.0.0.0") && !ServerConfigStore.IsLoopbackHost("100.64.12.34") && !ServerConfigStore.IsLoopbackHost("192.168.1.50"),
+            "Expected LAN/VPN/wildcard hosts to be classified as non-loopback");
+
+        // 3. server.json atomic save & load round-trip
+        string cfgPath = Path.Combine(root, "nested", "server.json");
+        var saved = new LoraForgeServerConfig
+        {
+            Host = "100.64.12.34",
+            Port = 8865,
+            ApiKey = key1,
+            AllowInsecureRemote = false
+        };
+        string writtenPath = ServerConfigStore.Save(saved, cfgPath);
+        Assert(File.Exists(writtenPath), "Expected server.json to exist after Save");
+        var loaded = ServerConfigStore.Load(cfgPath);
+        Assert(loaded.Host == "100.64.12.34" && loaded.Port == 8865 && loaded.ApiKey == key1 && !loaded.AllowInsecureRemote,
+            $"Unexpected server.json round-trip: {loaded}");
+
+        // 4. Resolution precedence: CLI > environment > server.json > defaults
+        string? origHost = Environment.GetEnvironmentVariable("LORAFORGE_HOST");
+        string? origPort = Environment.GetEnvironmentVariable("LORAFORGE_PORT");
+        string? origKey = Environment.GetEnvironmentVariable("LORAFORGE_API_KEY");
+        try
+        {
+            Environment.SetEnvironmentVariable("LORAFORGE_HOST", null);
+            Environment.SetEnvironmentVariable("LORAFORGE_PORT", null);
+            Environment.SetEnvironmentVariable("LORAFORGE_API_KEY", null);
+
+            var fromFile = ServerConfigStore.ResolveEffective(configPath: cfgPath);
+            Assert(fromFile.Host == "100.64.12.34" && fromFile.Port == 8865 && fromFile.ApiKey == key1,
+                $"Expected server.json values when env/CLI unset, got {fromFile}");
+
+            Environment.SetEnvironmentVariable("LORAFORGE_HOST", "192.168.1.77");
+            Environment.SetEnvironmentVariable("LORAFORGE_PORT", "9123");
+            Environment.SetEnvironmentVariable("LORAFORGE_API_KEY", "env-token-xyz");
+            var fromEnv = ServerConfigStore.ResolveEffective(configPath: cfgPath);
+            Assert(fromEnv.Host == "192.168.1.77" && fromEnv.Port == 9123 && fromEnv.ApiKey == "env-token-xyz",
+                $"Expected env vars to override server.json, got {fromEnv}");
+
+            var fromCli = ServerConfigStore.ResolveEffective(
+                cliHost: "0.0.0.0",
+                cliPort: 9876,
+                cliApiKey: "cli-token-abc",
+                configPath: cfgPath);
+            Assert(fromCli.Host == "0.0.0.0" && fromCli.Port == 9876 && fromCli.ApiKey == "cli-token-abc",
+                $"Expected CLI args to override env & server.json, got {fromCli}");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LORAFORGE_HOST", origHost);
+            Environment.SetEnvironmentVariable("LORAFORGE_PORT", origPort);
+            Environment.SetEnvironmentVariable("LORAFORGE_API_KEY", origKey);
+        }
+
+        // 5. Interface enumeration always exposes 127.0.0.1 and 0.0.0.0
+        var addrs = ServerConfigStore.EnumerateBindableAddresses();
+        Assert(addrs.Any(a => a.Address == "127.0.0.1" && a.Category == "Loopback"), "Expected 127.0.0.1 in EnumerateBindableAddresses");
+        Assert(addrs.Any(a => a.Address == "0.0.0.0" && a.Category == "All"), "Expected 0.0.0.0 in EnumerateBindableAddresses");
+
+        // 6. Live non-admin TcpListener binding on 0.0.0.0 (zero Windows URLACL required!) + /api/health metadata
+        using var server = new LoraForgeApiServer(new LoraForgeApiServerOptions
+        {
+            Host = "0.0.0.0",
+            Port = 0, // atomic ephemeral port
+            ApiKey = key1
+        });
+        server.Start();
+        try
+        {
+            Assert(server.IsRunning && server.BindHost == "0.0.0.0" && server.BoundPort > 0, "Expected running 0.0.0.0 server with ephemeral BoundPort");
+            Assert(server.GetReachableUrls().Count >= 1, "Expected at least one reachable URL");
+
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{server.BoundPort}"), Timeout = TimeSpan.FromSeconds(15) };
+            using (var hDoc = JsonDocument.Parse(await http.GetStringAsync("/api/health")))
+            {
+                Assert(hDoc.RootElement.GetProperty("bind_host").GetString() == "0.0.0.0", "Expected bind_host=0.0.0.0 in /api/health");
+                Assert(hDoc.RootElement.GetProperty("bind_port").GetInt32() == server.BoundPort, "Expected matching bind_port in /api/health");
+                Assert(hDoc.RootElement.GetProperty("reachable_urls").GetArrayLength() >= 1, "Expected reachable_urls array in /api/health");
+            }
+
+            // Auth required on non-loopback bind
+            var unauth = await http.GetAsync("/api/jobs");
+            Assert(unauth.StatusCode == HttpStatusCode.Unauthorized, $"Expected 401 without Bearer token, got {unauth.StatusCode}");
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", key1);
+            var authOk = await http.GetAsync("/api/jobs");
+            Assert(authOk.StatusCode == HttpStatusCode.OK, $"Expected 200 with Bearer token, got {authOk.StatusCode}");
+
+            // 7. Starting a second server on the exact same occupied IP & port fails with a clear port-in-use message
+            bool caughtConflict = false;
+            try
+            {
+                using var conflictSrv = new LoraForgeApiServer(new LoraForgeApiServerOptions
+                {
+                    Host = "0.0.0.0",
+                    Port = server.BoundPort,
+                    ApiKey = key1
+                });
+                conflictSrv.Start();
+            }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("already in use", StringComparison.OrdinalIgnoreCase))
+            {
+                caughtConflict = true;
+            }
+            Assert(caughtConflict, "Starting a second server on an occupied port must throw a clear 'already in use' InvalidOperationException");
         }
         finally
         {

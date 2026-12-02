@@ -6,7 +6,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/ssfdre38/lora-forge/main/scripts/install.sh | bash
 #   curl -fsSL https://raw.githubusercontent.com/ssfdre38/lora-forge/main/scripts/install.sh | bash -s -- --systemd
-#   curl -fsSL https://raw.githubusercontent.com/ssfdre38/lora-forge/main/scripts/install.sh | bash -s -- --systemd --host 0.0.0.0 --api-key "my-secret"
+#   curl -fsSL https://raw.githubusercontent.com/ssfdre38/lora-forge/main/scripts/install.sh | bash -s -- --systemd --host 100.64.0.10 --port 8865 --api-key "my-secret"
 
 set -euo pipefail
 
@@ -17,16 +17,34 @@ ENABLE_SYSTEMD=0
 BIND_HOST="127.0.0.1"
 BIND_PORT="7865"
 API_KEY=""
+CUSTOM_SERVER_CFG=0
 UNINSTALL=0
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\r'/}"
+  s="${s//$'\n'/}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
+
+is_loopback_host() {
+  case "${1,,}" in
+    ""|"127.0.0.1"|"localhost"|"::1"|"[::1]") return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --version) VERSION="${2:?Missing value for --version}"; shift 2 ;;
     --system) SYSTEM_INSTALL=1; shift ;;
     --systemd) ENABLE_SYSTEMD=1; shift ;;
-    --host) BIND_HOST="${2:?Missing value for --host}"; shift 2 ;;
-    --port) BIND_PORT="${2:?Missing value for --port}"; shift 2 ;;
-    --api-key) API_KEY="${2:?Missing value for --api-key}"; shift 2 ;;
+    --host|--ip) BIND_HOST="${2:?Missing value for $1}"; CUSTOM_SERVER_CFG=1; shift 2 ;;
+    --port) BIND_PORT="${2:?Missing value for --port}"; CUSTOM_SERVER_CFG=1; shift 2 ;;
+    --api-key) API_KEY="${2:?Missing value for --api-key}"; CUSTOM_SERVER_CFG=1; shift 2 ;;
     --uninstall) UNINSTALL=1; shift ;;
     -h|--help)
       cat <<'EOF'
@@ -35,15 +53,27 @@ Options:
   --version <tag>    Install a specific release tag (default: latest)
   --system           Install to /usr/local instead of ~/.local (requires root)
   --systemd          Install & start user systemd service for the Headless Web UI
-  --host <addr>      Bind host for systemd service (default: 127.0.0.1)
-  --port <port>      Bind port for systemd service (default: 7865)
-  --api-key <token>  Bearer API key stored in ~/.config/lora-forge/env (chmod 600)
+  --host|--ip <addr> Bind IP address saved to server.json & systemd (default: 127.0.0.1)
+  --port <port>      Bind TCP port saved to server.json & systemd (default: 7865)
+  --api-key <token>  Bearer API key stored in server.json & env (chmod 600)
   --uninstall        Remove installed binaries and optional user systemd unit
 EOF
       exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
+
+if ! [[ "$BIND_PORT" =~ ^[0-9]+$ ]] || [ "$BIND_PORT" -lt 1 ] || [ "$BIND_PORT" -gt 65535 ]; then
+  echo "[LoRA Forge] Invalid --port '${BIND_PORT}'. Expected an integer between 1 and 65535." >&2
+  exit 2
+fi
+
+if [ "$CUSTOM_SERVER_CFG" -eq 1 ] || [ "$ENABLE_SYSTEMD" -eq 1 ]; then
+  if ! is_loopback_host "$BIND_HOST" && [ -z "$API_KEY" ]; then
+    echo "[LoRA Forge] Refusing to configure non-loopback bind (${BIND_HOST}) without --api-key." >&2
+    exit 2
+  fi
+fi
 
 if [ "$SYSTEM_INSTALL" -eq 1 ]; then
   BIN_DIR="/usr/local/bin"
@@ -77,7 +107,7 @@ if [ "$VERSION" = "latest" ]; then
   echo "[LoRA Forge] Resolving latest GitHub release..."
   VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   if [ -z "$VERSION" ]; then
-    echo "[LoRA Forge] Could not resolve latest release tag. Pass --version v0.3.0 explicitly." >&2
+    echo "[LoRA Forge] Could not resolve latest release tag. Pass --version v0.4.0 explicitly." >&2
     exit 1
   fi
 fi
@@ -108,12 +138,27 @@ ln -sf "${SHARE_DIR}/lora-forge" "${BIN_DIR}/lora-forge"
 echo ""
 "${BIN_DIR}/lora-forge" --version
 
+CONF_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/lora-forge"
+if [ "$CUSTOM_SERVER_CFG" -eq 1 ] || [ "$ENABLE_SYSTEMD" -eq 1 ]; then
+  mkdir -p "$CONF_DIR"
+  ESC_HOST="$(json_escape "$BIND_HOST")"
+  ESC_KEY="$(json_escape "$API_KEY")"
+  {
+    printf '{\n'
+    printf '  "host": "%s",\n' "$ESC_HOST"
+    printf '  "port": %s,\n' "$BIND_PORT"
+    if [ -n "$API_KEY" ]; then
+      printf '  "api_key": "%s",\n' "$ESC_KEY"
+    fi
+    printf '  "allow_insecure_remote": false\n'
+    printf '}\n'
+  } > "${CONF_DIR}/server.json.tmp"
+  chmod 600 "${CONF_DIR}/server.json.tmp"
+  mv -f "${CONF_DIR}/server.json.tmp" "${CONF_DIR}/server.json"
+  echo "[LoRA Forge] Saved server config -> ${CONF_DIR}/server.json (${BIND_HOST}:${BIND_PORT})"
+fi
+
 if [ "$ENABLE_SYSTEMD" -eq 1 ]; then
-  if [ "$BIND_HOST" != "127.0.0.1" ] && [ "$BIND_HOST" != "localhost" ] && [ -z "$API_KEY" ]; then
-    echo "[LoRA Forge] Refusing to configure non-loopback systemd bind (${BIND_HOST}) without --api-key." >&2
-    exit 2
-  fi
-  CONF_DIR="${HOME}/.config/lora-forge"
   UNIT_DIR="${HOME}/.config/systemd/user"
   mkdir -p "$CONF_DIR" "$UNIT_DIR"
   {
@@ -134,7 +179,7 @@ After=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=-${CONF_DIR}/env
-ExecStart=${BIN_DIR}/lora-forge serve --host \${LORAFORGE_HOST} --port \${LORAFORGE_PORT}
+ExecStart=${BIN_DIR}/lora-forge serve
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
@@ -162,6 +207,8 @@ esac
 
 echo ""
 echo "Launch Headless Web UI anytime:"
-echo "  lora-forge serve --host 127.0.0.1 --port ${BIND_PORT}"
+echo "  lora-forge serve                                         # Uses saved server.json (${BIND_HOST}:${BIND_PORT})"
+echo "  lora-forge serve --list-ips                              # List detected local / LAN / VPN IP addresses"
+echo "  lora-forge serve --host <ip> --port <port> --save-config # Save custom LAN/VPN IP & port"
 echo "On a remote GPU/TPU server, forward the port over SSH:"
 echo "  ssh -L ${BIND_PORT}:127.0.0.1:${BIND_PORT} <user>@<server>   # then open http://127.0.0.1:${BIND_PORT}/"

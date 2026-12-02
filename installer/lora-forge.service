@@ -14,10 +14,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment="LORAFORGE_HOST=127.0.0.1"
-Environment="LORAFORGE_PORT=7865"
 EnvironmentFile=-%h/.config/lora-forge/env
-ExecStart=%h/.local/bin/lora-forge serve --host ${LORAFORGE_HOST} --port ${LORAFORGE_PORT}
+ExecStart=%h/.local/bin/lora-forge serve
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true

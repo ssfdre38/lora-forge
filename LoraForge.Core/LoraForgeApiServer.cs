@@ -4,6 +4,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -65,30 +66,37 @@ public sealed class LoraForgeApiServer : IDisposable
         Converters = { new JsonStringEnumConverter() }
     };
 
+    private const int MaxHeaderBytes = 64 * 1024;
+
     private readonly LoraForgeApiServerOptions _options;
     private readonly byte[]? _apiKeyBytes;
-    private readonly HttpListener _listener = new();
+    private readonly IPAddress _bindAddress;
+    private readonly string _bindHostLabel;
+    private readonly int _requestedPort;
+    private TcpListener? _listener;
     private readonly ConcurrentDictionary<string, JobRecord> _jobs = new(StringComparer.Ordinal);
     private readonly DateTimeOffset _startedAtUtc = DateTimeOffset.UtcNow;
     private CancellationTokenSource? _serverCts;
     private Task? _acceptLoop;
     private bool _disposed;
 
-    public string BaseUrl { get; }
+    public string BindHost => _bindHostLabel;
+    public int BoundPort { get; private set; }
+    public string BaseUrl { get; private set; }
+    public bool IsRunning => _listener is not null && _serverCts is { IsCancellationRequested: false };
 
     public LoraForgeApiServer(LoraForgeApiServerOptions? options = null)
     {
         _options = options ?? new LoraForgeApiServerOptions();
-        if (_options.Port is < 1 or > 65535)
+        if (_options.Port is < 0 or > 65535)
         {
-            throw new ArgumentOutOfRangeException(nameof(options), "Port must be between 1 and 65535.");
+            throw new ArgumentOutOfRangeException(nameof(options), "Port must be between 0 and 65535.");
         }
 
         string host = string.IsNullOrWhiteSpace(_options.Host) ? "127.0.0.1" : _options.Host.Trim();
-        bool isLoopback = host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
-            || host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-            || host.Equals("::1", StringComparison.OrdinalIgnoreCase)
-            || host.Equals("[::1]", StringComparison.OrdinalIgnoreCase);
+        _bindAddress = ServerConfigStore.ResolveBindAddress(host);
+        _bindHostLabel = host is "*" or "+" ? "0.0.0.0" : host;
+        bool isLoopback = ServerConfigStore.IsLoopbackHost(host);
 
         bool hasKey = !string.IsNullOrWhiteSpace(_options.ApiKey);
         if (!isLoopback && !hasKey && !_options.AllowInsecureRemote)
@@ -103,32 +111,98 @@ public sealed class LoraForgeApiServer : IDisposable
             _apiKeyBytes = Encoding.UTF8.GetBytes(_options.ApiKey!.Trim());
         }
 
-        string prefixHost = host is "0.0.0.0" or "*" or "+" ? "+" : host;
-        BaseUrl = $"http://{(prefixHost == "+" ? "127.0.0.1" : prefixHost)}:{_options.Port}";
-        _listener.Prefixes.Add($"http://{prefixHost}:{_options.Port}/");
+        _requestedPort = _options.Port;
+        BoundPort = _options.Port;
+        BaseUrl = FormatBaseUrl(_bindAddress, BoundPort);
     }
 
-    /// <summary>Starts listening for incoming HTTP REST and SSE requests.</summary>
+    /// <summary>Starts listening for incoming HTTP REST, Web UI, and SSE requests (no admin/URLACL required).</summary>
     public void Start(CancellationToken externalCt = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_listener.IsListening) return;
+        if (_listener is not null) return;
 
+        var listener = new TcpListener(_bindAddress, _requestedPort);
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                listener.ExclusiveAddressUse = true;
+            }
+            else
+            {
+                listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            }
+            listener.Start(backlog: 64);
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
+        {
+            try { listener.Dispose(); } catch { }
+            throw new InvalidOperationException(
+                $"Port {_requestedPort} on {_bindHostLabel} is already in use by another application. " +
+                "Choose another port with --port <number>, LORAFORGE_PORT, or server.json.", ex);
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressNotAvailable)
+        {
+            try { listener.Dispose(); } catch { }
+            throw new InvalidOperationException(
+                $"Cannot bind IP address '{_bindHostLabel}' — it is not assigned to an active local or VPN network interface on this machine.", ex);
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AccessDenied)
+        {
+            try { listener.Dispose(); } catch { }
+            throw new InvalidOperationException(
+                $"Access denied binding {_bindHostLabel}:{_requestedPort}. Try a port >= 1024 (e.g. 7865 or 7890).", ex);
+        }
+        catch
+        {
+            try { listener.Dispose(); } catch { }
+            throw;
+        }
+
+        _listener = listener;
+        BoundPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        BaseUrl = FormatBaseUrl(_bindAddress, BoundPort);
         _serverCts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
-        _listener.Start();
-        _acceptLoop = Task.Run(() => AcceptLoopAsync(_serverCts.Token), CancellationToken.None);
+        _acceptLoop = Task.Run(() => AcceptLoopAsync(listener, _serverCts.Token), CancellationToken.None);
     }
 
-    /// <summary>Signals graceful stop to active jobs and stops the HTTP listener.</summary>
+    /// <summary>Returns all local / LAN / VPN URLs where this running server can be reached.</summary>
+    public IReadOnlyList<string> GetReachableUrls()
+    {
+        if (_bindAddress.Equals(IPAddress.Any) || _bindAddress.Equals(IPAddress.IPv6Any))
+        {
+            var urls = new List<string> { $"http://127.0.0.1:{BoundPort}/" };
+            foreach (var addr in ServerConfigStore.EnumerateBindableAddresses())
+            {
+                if (addr.Category is "Loopback" or "All") continue;
+                urls.Add($"http://{addr.Address}:{BoundPort}/");
+            }
+            return urls;
+        }
+        return [BaseUrl + "/"];
+    }
+
+    private static string FormatBaseUrl(IPAddress bindIp, int port)
+    {
+        if (bindIp.Equals(IPAddress.Any)) return $"http://127.0.0.1:{port}";
+        if (bindIp.Equals(IPAddress.IPv6Any)) return $"http://[::1]:{port}";
+        return bindIp.AddressFamily == AddressFamily.InterNetworkV6
+            ? $"http://[{bindIp}]:{port}"
+            : $"http://{bindIp}:{port}";
+    }
+
+    /// <summary>Signals graceful stop to active jobs and stops the TCP listener.</summary>
     public async Task StopAsync()
     {
-        if (_serverCts is null) return;
-        try { _serverCts.Cancel(); } catch { }
+        if (_serverCts is null && _listener is null) return;
+        try { _serverCts?.Cancel(); } catch { }
         foreach (var kv in _jobs)
         {
             kv.Value.RequestStop();
         }
-        try { if (_listener.IsListening) _listener.Stop(); } catch { }
+        try { _listener?.Stop(); } catch { }
+        _listener = null;
         if (_acceptLoop is not null)
         {
             try { await _acceptLoop.ConfigureAwait(false); } catch { }
@@ -141,276 +215,283 @@ public sealed class LoraForgeApiServer : IDisposable
         _disposed = true;
         try { _serverCts?.Cancel(); } catch { }
         foreach (var kv in _jobs) kv.Value.RequestStop();
-        try { _listener.Close(); } catch { }
+        try { _listener?.Stop(); } catch { }
+        _listener = null;
         try { _serverCts?.Dispose(); } catch { }
     }
 
-    private async Task AcceptLoopAsync(CancellationToken ct)
+    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested && _listener.IsListening)
+        while (!ct.IsCancellationRequested)
         {
-            HttpListenerContext ctx;
+            TcpClient client;
             try
             {
-                ctx = await _listener.GetContextAsync().ConfigureAwait(false);
+                client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
             }
-            catch (HttpListenerException) { break; }
+            catch (OperationCanceledException) { break; }
+            catch (SocketException) { break; }
             catch (ObjectDisposedException) { break; }
             catch (InvalidOperationException) { break; }
 
-            _ = Task.Run(() => HandleRequestSafeAsync(ctx, ct), CancellationToken.None);
+            _ = Task.Run(() => HandleClientSafeAsync(client, ct), CancellationToken.None);
         }
     }
 
-    private async Task HandleRequestSafeAsync(HttpListenerContext ctx, CancellationToken ct)
+    private async Task HandleClientSafeAsync(TcpClient client, CancellationToken ct)
     {
-        HttpListenerResponse res = ctx.Response;
-        res.Headers["X-Content-Type-Options"] = "nosniff";
-        res.Headers["Cache-Control"] = "no-store";
-
-        try
+        using (client)
         {
-            string method = ctx.Request.HttpMethod.ToUpperInvariant();
-            string path = (ctx.Request.Url?.AbsolutePath ?? "/").TrimEnd('/');
-            if (path.Length == 0) path = "/";
-
-            // Public embedded dark Web UI (shell only — API calls still enforce Bearer auth when configured)
-            if (method == "GET" && path is "/" or "/index.html")
+            client.NoDelay = true;
+            using NetworkStream stream = client.GetStream();
+            try
             {
-                await WriteWebUiHtmlAsync(res, ct).ConfigureAwait(false);
-                return;
+                RawHttpRequest? req = await ReadHttpRequestAsync(stream, _options.MaxRequestBodyBytes, ct).ConfigureAwait(false);
+                if (req is null) return;
+                await RouteRequestAsync(req, stream, ct).ConfigureAwait(false);
             }
-
-            // Public AGPLv3 Section 13 + health discovery endpoints
-            if (method == "GET" && path == "/api/health")
+            catch (RequestTooLargeException ex)
             {
-                await WriteJsonAsync(res, 200, BuildHealthPayload(), ct).ConfigureAwait(false);
-                return;
+                await SafeWriteErrorAsync(stream, 413, ex.Message, ct).ConfigureAwait(false);
             }
-            if (method == "GET" && path == "/api/license")
+            catch (BadHttpRequestException ex)
             {
-                await WriteJsonAsync(res, 200, BuildLicensePayload(), ct).ConfigureAwait(false);
-                return;
+                await SafeWriteErrorAsync(stream, 400, ex.Message, ct).ConfigureAwait(false);
             }
-
-            if (!IsAuthorized(ctx.Request))
+            catch (Exception ex) when (ex is ArgumentException or JsonException or FileNotFoundException or DirectoryNotFoundException or InvalidDataException or InvalidOperationException)
             {
-                res.Headers["WWW-Authenticate"] = "Bearer realm=\"LoRA Forge API\"";
-                await WriteErrorAsync(res, 401, "Unauthorized. Provide a valid 'Authorization: Bearer <api_key>' header.", ct).ConfigureAwait(false);
-                return;
+                await SafeWriteErrorAsync(stream, 400, ex.Message, ct).ConfigureAwait(false);
             }
-
-            // Job management & live SSE endpoints
-            if (method == "GET" && path == "/api/jobs")
+            catch (OperationCanceledException) { }
+            catch (IOException) { }
+            catch (SocketException) { }
+            catch (Exception ex)
             {
-                var list = _jobs.Values
-                    .OrderByDescending(j => j.CreatedAtUtc)
-                    .Select(j => j.ToSnapshot(includeLogs: false))
-                    .ToList();
-                await WriteJsonAsync(res, 200, new { jobs = list }, ct).ConfigureAwait(false);
-                return;
+                await SafeWriteErrorAsync(stream, 500, ex.Message, ct).ConfigureAwait(false);
             }
-
-            if (path.StartsWith("/api/jobs/", StringComparison.Ordinal))
-            {
-                string tail = path["/api/jobs/".Length..];
-                if (method == "POST" && tail is "prep" or "wd14" or "caption" or "train-cpu" or "video-caption" or "video-prep")
-                {
-                    using var doc = await ReadJsonBodyAsync(ctx.Request, ct).ConfigureAwait(false);
-                    var job = tail switch
-                    {
-                        "prep" => StartPrepJob(doc.RootElement),
-                        "wd14" => StartWd14Job(doc.RootElement),
-                        "caption" => StartCaptionJob(doc.RootElement),
-                        "train-cpu" => StartTrainCpuJob(doc.RootElement),
-                        "video-caption" => StartVideoCaptionJob(doc.RootElement),
-                        "video-prep" => StartVideoPrepJob(doc.RootElement),
-                        _ => throw new InvalidOperationException("Unknown job type.")
-                    };
-                    await WriteJsonAsync(res, 202, new
-                    {
-                        job_id = job.Id,
-                        kind = job.Kind,
-                        status = job.Status,
-                        status_url = $"/api/jobs/{job.Id}",
-                        events_url = $"/api/jobs/{job.Id}/events",
-                        sample_url = $"/api/jobs/{job.Id}/sample",
-                        stop_url = $"/api/jobs/{job.Id}/stop"
-                    }, ct).ConfigureAwait(false);
-                    return;
-                }
-
-                string[] segs = tail.Split('/', StringSplitOptions.RemoveEmptyEntries);
-                if (segs.Length == 1 && method == "GET")
-                {
-                    if (!_jobs.TryGetValue(segs[0], out var job))
-                    {
-                        await WriteErrorAsync(res, 404, $"Job not found: {segs[0]}", ct).ConfigureAwait(false);
-                        return;
-                    }
-                    await WriteJsonAsync(res, 200, job.ToSnapshot(includeLogs: true), ct).ConfigureAwait(false);
-                    return;
-                }
-
-                if (segs.Length == 2 && segs[1] == "events" && method == "GET")
-                {
-                    if (!_jobs.TryGetValue(segs[0], out var job))
-                    {
-                        await WriteErrorAsync(res, 404, $"Job not found: {segs[0]}", ct).ConfigureAwait(false);
-                        return;
-                    }
-                    await StreamJobEventsAsync(res, job, ct).ConfigureAwait(false);
-                    return;
-                }
-
-                if (segs.Length == 2 && segs[1] == "sample" && method == "GET")
-                {
-                    if (!_jobs.TryGetValue(segs[0], out var job))
-                    {
-                        await WriteErrorAsync(res, 404, $"Job not found: {segs[0]}", ct).ConfigureAwait(false);
-                        return;
-                    }
-                    string? samplePath = job.GetVerifiedSamplePath();
-                    if (string.IsNullOrEmpty(samplePath) || !File.Exists(samplePath))
-                    {
-                        await WriteErrorAsync(res, 404, "No checkpoint sample image generated for this job yet.", ct).ConfigureAwait(false);
-                        return;
-                    }
-                    byte[] pngBytes = await File.ReadAllBytesAsync(samplePath, ct).ConfigureAwait(false);
-                    res.StatusCode = 200;
-                    res.ContentType = "image/png";
-                    res.ContentLength64 = pngBytes.Length;
-                    await res.OutputStream.WriteAsync(pngBytes, ct).ConfigureAwait(false);
-                    res.OutputStream.Close();
-                    return;
-                }
-
-                if (segs.Length == 2 && segs[1] == "stop" && method == "POST")
-                {
-                    if (!_jobs.TryGetValue(segs[0], out var job))
-                    {
-                        await WriteErrorAsync(res, 404, $"Job not found: {segs[0]}", ct).ConfigureAwait(false);
-                        return;
-                    }
-                    job.RequestStop();
-                    await WriteJsonAsync(res, 202, new
-                    {
-                        job_id = job.Id,
-                        status = job.Status,
-                        message = "Graceful stop signaled."
-                    }, ct).ConfigureAwait(false);
-                    return;
-                }
-            }
-
-            // Synchronous core endpoints
-            if (method == "POST")
-            {
-                switch (path)
-                {
-                    case "/api/scan":
-                    {
-                        using var doc = await ReadJsonBodyAsync(ctx.Request, ct).ConfigureAwait(false);
-                        var payload = HandleScan(doc.RootElement, ct);
-                        await WriteJsonAsync(res, 200, payload, ct).ConfigureAwait(false);
-                        return;
-                    }
-                    case "/api/video/scan":
-                    {
-                        using var doc = await ReadJsonBodyAsync(ctx.Request, ct).ConfigureAwait(false);
-                        var payload = await HandleVideoScanAsync(doc.RootElement, ct).ConfigureAwait(false);
-                        await WriteJsonAsync(res, 200, payload, ct).ConfigureAwait(false);
-                        return;
-                    }
-                    case "/api/tags/analyze":
-                    {
-                        using var doc = await ReadJsonBodyAsync(ctx.Request, ct).ConfigureAwait(false);
-                        var payload = HandleTagsAnalyze(doc.RootElement);
-                        await WriteJsonAsync(res, 200, payload, ct).ConfigureAwait(false);
-                        return;
-                    }
-                    case "/api/tags/apply":
-                    {
-                        using var doc = await ReadJsonBodyAsync(ctx.Request, ct).ConfigureAwait(false);
-                        var payload = HandleTagsApply(doc.RootElement);
-                        await WriteJsonAsync(res, 200, payload, ct).ConfigureAwait(false);
-                        return;
-                    }
-                    case "/api/emit":
-                    {
-                        using var doc = await ReadJsonBodyAsync(ctx.Request, ct).ConfigureAwait(false);
-                        var payload = HandleEmit(doc.RootElement);
-                        await WriteJsonAsync(res, 200, payload, ct).ConfigureAwait(false);
-                        return;
-                    }
-                    case "/api/inspect":
-                    {
-                        using var doc = await ReadJsonBodyAsync(ctx.Request, ct).ConfigureAwait(false);
-                        var payload = HandleInspect(doc.RootElement);
-                        await WriteJsonAsync(res, 200, payload, ct).ConfigureAwait(false);
-                        return;
-                    }
-                    case "/api/convert":
-                    {
-                        using var doc = await ReadJsonBodyAsync(ctx.Request, ct).ConfigureAwait(false);
-                        var payload = HandleConvert(doc.RootElement);
-                        await WriteJsonAsync(res, 200, payload, ct).ConfigureAwait(false);
-                        return;
-                    }
-                    case "/api/haven/check":
-                    {
-                        using var doc = await ReadJsonBodyAsync(ctx.Request, ct).ConfigureAwait(false);
-                        string url = GetStr(doc.RootElement, "url", "http://127.0.0.1:1234");
-                        var snap = await HavenBridgeClient.ProbeTelemetryAsync(url, ct).ConfigureAwait(false);
-                        await WriteJsonAsync(res, 200, snap, ct).ConfigureAwait(false);
-                        return;
-                    }
-                    case "/api/haven/render":
-                    {
-                        using var doc = await ReadJsonBodyAsync(ctx.Request, ct).ConfigureAwait(false);
-                        string url = GetStr(doc.RootElement, "url", "http://127.0.0.1:1234");
-                        string prompt = GetStr(doc.RootElement, "prompt", "cinematic portrait, high detail");
-                        string lora = RequireStr(doc.RootElement, "lora");
-                        double weight = GetDouble(doc.RootElement, "weight", 0.8);
-                        int width = Math.Clamp(GetInt(doc.RootElement, "width", 512), 256, 2048);
-                        int height = Math.Clamp(GetInt(doc.RootElement, "height", 512), 256, 2048);
-                        byte[] png = await HavenBridgeClient.SmokeTestRenderAsync(url, prompt, lora, weight, width, height, ct).ConfigureAwait(false);
-                        await WriteJsonAsync(res, 200, new
-                        {
-                            content_type = "image/png",
-                            bytes = png.Length,
-                            image_base64 = Convert.ToBase64String(png)
-                        }, ct).ConfigureAwait(false);
-                        return;
-                    }
-                }
-            }
-
-            await WriteErrorAsync(res, 404, $"Unknown route: {method} {path}", ct).ConfigureAwait(false);
-        }
-        catch (RequestTooLargeException ex)
-        {
-            await SafeWriteErrorAsync(res, 413, ex.Message, ct).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is ArgumentException or JsonException or FileNotFoundException or DirectoryNotFoundException or InvalidDataException or InvalidOperationException)
-        {
-            await SafeWriteErrorAsync(res, 400, ex.Message, ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            try { res.Abort(); } catch { }
-        }
-        catch (Exception ex)
-        {
-            await SafeWriteErrorAsync(res, 500, ex.Message, ct).ConfigureAwait(false);
         }
     }
 
-    private bool IsAuthorized(HttpListenerRequest req)
+    private async Task RouteRequestAsync(RawHttpRequest req, Stream stream, CancellationToken ct)
+    {
+        string method = req.Method;
+        string path = req.Path;
+
+        // Public embedded dark Web UI (shell only — API calls still enforce Bearer auth when configured)
+        if (method == "GET" && path is "/" or "/index.html")
+        {
+            await WriteWebUiHtmlAsync(stream, ct).ConfigureAwait(false);
+            return;
+        }
+
+        // Public AGPLv3 Section 13 + health discovery endpoints
+        if (method == "GET" && path == "/api/health")
+        {
+            await WriteJsonAsync(stream, 200, BuildHealthPayload(), ct).ConfigureAwait(false);
+            return;
+        }
+        if (method == "GET" && path == "/api/license")
+        {
+            await WriteJsonAsync(stream, 200, BuildLicensePayload(), ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (!IsAuthorized(req))
+        {
+            var extra = new Dictionary<string, string> { ["WWW-Authenticate"] = "Bearer realm=\"LoRA Forge API\"" };
+            await WriteErrorAsync(stream, 401, "Unauthorized. Provide a valid 'Authorization: Bearer <api_key>' header.", ct, extra).ConfigureAwait(false);
+            return;
+        }
+
+        // Job management & live SSE endpoints
+        if (method == "GET" && path == "/api/jobs")
+        {
+            var list = _jobs.Values
+                .OrderByDescending(j => j.CreatedAtUtc)
+                .Select(j => j.ToSnapshot(includeLogs: false))
+                .ToList();
+            await WriteJsonAsync(stream, 200, new { jobs = list }, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (path.StartsWith("/api/jobs/", StringComparison.Ordinal))
+        {
+            string tail = path["/api/jobs/".Length..];
+            if (method == "POST" && tail is "prep" or "wd14" or "caption" or "train-cpu" or "video-caption" or "video-prep")
+            {
+                using var doc = ParseJsonBody(req.Body);
+                var job = tail switch
+                {
+                    "prep" => StartPrepJob(doc.RootElement),
+                    "wd14" => StartWd14Job(doc.RootElement),
+                    "caption" => StartCaptionJob(doc.RootElement),
+                    "train-cpu" => StartTrainCpuJob(doc.RootElement),
+                    "video-caption" => StartVideoCaptionJob(doc.RootElement),
+                    "video-prep" => StartVideoPrepJob(doc.RootElement),
+                    _ => throw new InvalidOperationException("Unknown job type.")
+                };
+                await WriteJsonAsync(stream, 202, new
+                {
+                    job_id = job.Id,
+                    kind = job.Kind,
+                    status = job.Status,
+                    status_url = $"/api/jobs/{job.Id}",
+                    events_url = $"/api/jobs/{job.Id}/events",
+                    sample_url = $"/api/jobs/{job.Id}/sample",
+                    stop_url = $"/api/jobs/{job.Id}/stop"
+                }, ct).ConfigureAwait(false);
+                return;
+            }
+
+            string[] segs = tail.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (segs.Length == 1 && method == "GET")
+            {
+                if (!_jobs.TryGetValue(segs[0], out var job))
+                {
+                    await WriteErrorAsync(stream, 404, $"Job not found: {segs[0]}", ct).ConfigureAwait(false);
+                    return;
+                }
+                await WriteJsonAsync(stream, 200, job.ToSnapshot(includeLogs: true), ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (segs.Length == 2 && segs[1] == "events" && method == "GET")
+            {
+                if (!_jobs.TryGetValue(segs[0], out var job))
+                {
+                    await WriteErrorAsync(stream, 404, $"Job not found: {segs[0]}", ct).ConfigureAwait(false);
+                    return;
+                }
+                await StreamJobEventsAsync(stream, job, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (segs.Length == 2 && segs[1] == "sample" && method == "GET")
+            {
+                if (!_jobs.TryGetValue(segs[0], out var job))
+                {
+                    await WriteErrorAsync(stream, 404, $"Job not found: {segs[0]}", ct).ConfigureAwait(false);
+                    return;
+                }
+                string? samplePath = job.GetVerifiedSamplePath();
+                if (string.IsNullOrEmpty(samplePath) || !File.Exists(samplePath))
+                {
+                    await WriteErrorAsync(stream, 404, "No checkpoint sample image generated for this job yet.", ct).ConfigureAwait(false);
+                    return;
+                }
+                byte[] pngBytes = await File.ReadAllBytesAsync(samplePath, ct).ConfigureAwait(false);
+                await WriteRawResponseAsync(stream, 200, "image/png", pngBytes, null, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (segs.Length == 2 && segs[1] == "stop" && method == "POST")
+            {
+                if (!_jobs.TryGetValue(segs[0], out var job))
+                {
+                    await WriteErrorAsync(stream, 404, $"Job not found: {segs[0]}", ct).ConfigureAwait(false);
+                    return;
+                }
+                job.RequestStop();
+                await WriteJsonAsync(stream, 202, new
+                {
+                    job_id = job.Id,
+                    status = job.Status,
+                    message = "Graceful stop signaled."
+                }, ct).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        // Synchronous core endpoints
+        if (method == "POST")
+        {
+            switch (path)
+            {
+                case "/api/scan":
+                {
+                    using var doc = ParseJsonBody(req.Body);
+                    var payload = HandleScan(doc.RootElement, ct);
+                    await WriteJsonAsync(stream, 200, payload, ct).ConfigureAwait(false);
+                    return;
+                }
+                case "/api/video/scan":
+                {
+                    using var doc = ParseJsonBody(req.Body);
+                    var payload = await HandleVideoScanAsync(doc.RootElement, ct).ConfigureAwait(false);
+                    await WriteJsonAsync(stream, 200, payload, ct).ConfigureAwait(false);
+                    return;
+                }
+                case "/api/tags/analyze":
+                {
+                    using var doc = ParseJsonBody(req.Body);
+                    var payload = HandleTagsAnalyze(doc.RootElement);
+                    await WriteJsonAsync(stream, 200, payload, ct).ConfigureAwait(false);
+                    return;
+                }
+                case "/api/tags/apply":
+                {
+                    using var doc = ParseJsonBody(req.Body);
+                    var payload = HandleTagsApply(doc.RootElement);
+                    await WriteJsonAsync(stream, 200, payload, ct).ConfigureAwait(false);
+                    return;
+                }
+                case "/api/emit":
+                {
+                    using var doc = ParseJsonBody(req.Body);
+                    var payload = HandleEmit(doc.RootElement);
+                    await WriteJsonAsync(stream, 200, payload, ct).ConfigureAwait(false);
+                    return;
+                }
+                case "/api/inspect":
+                {
+                    using var doc = ParseJsonBody(req.Body);
+                    var payload = HandleInspect(doc.RootElement);
+                    await WriteJsonAsync(stream, 200, payload, ct).ConfigureAwait(false);
+                    return;
+                }
+                case "/api/convert":
+                {
+                    using var doc = ParseJsonBody(req.Body);
+                    var payload = HandleConvert(doc.RootElement);
+                    await WriteJsonAsync(stream, 200, payload, ct).ConfigureAwait(false);
+                    return;
+                }
+                case "/api/haven/check":
+                {
+                    using var doc = ParseJsonBody(req.Body);
+                    string url = GetStr(doc.RootElement, "url", "http://127.0.0.1:1234");
+                    var snap = await HavenBridgeClient.ProbeTelemetryAsync(url, ct).ConfigureAwait(false);
+                    await WriteJsonAsync(stream, 200, snap, ct).ConfigureAwait(false);
+                    return;
+                }
+                case "/api/haven/render":
+                {
+                    using var doc = ParseJsonBody(req.Body);
+                    string url = GetStr(doc.RootElement, "url", "http://127.0.0.1:1234");
+                    string prompt = GetStr(doc.RootElement, "prompt", "cinematic portrait, high detail");
+                    string lora = RequireStr(doc.RootElement, "lora");
+                    double weight = GetDouble(doc.RootElement, "weight", 0.8);
+                    int width = Math.Clamp(GetInt(doc.RootElement, "width", 512), 256, 2048);
+                    int height = Math.Clamp(GetInt(doc.RootElement, "height", 512), 256, 2048);
+                    byte[] png = await HavenBridgeClient.SmokeTestRenderAsync(url, prompt, lora, weight, width, height, ct).ConfigureAwait(false);
+                    await WriteJsonAsync(stream, 200, new
+                    {
+                        content_type = "image/png",
+                        bytes = png.Length,
+                        image_base64 = Convert.ToBase64String(png)
+                    }, ct).ConfigureAwait(false);
+                    return;
+                }
+            }
+        }
+
+        await WriteErrorAsync(stream, 404, $"Unknown route: {method} {path}", ct).ConfigureAwait(false);
+    }
+
+    private bool IsAuthorized(RawHttpRequest req)
     {
         if (_apiKeyBytes is null) return true;
-        string? auth = req.Headers["Authorization"];
-        if (string.IsNullOrWhiteSpace(auth)) return false;
+        if (!req.Headers.TryGetValue("Authorization", out string? auth) || string.IsNullOrWhiteSpace(auth)) return false;
         const string prefix = "Bearer ";
         if (!auth.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
         byte[] supplied = Encoding.UTF8.GetBytes(auth[prefix.Length..].Trim());
@@ -420,7 +501,7 @@ public sealed class LoraForgeApiServer : IDisposable
 
     private object BuildHealthPayload()
     {
-        string ver = typeof(LoraForgeApiServer).Assembly.GetName().Version?.ToString(3) ?? "0.3.0";
+        string ver = typeof(LoraForgeApiServer).Assembly.GetName().Version?.ToString(3) ?? "0.4.0";
         int active = _jobs.Values.Count(j => j.Status is "queued" or "running" or "stopping");
         return new
         {
@@ -428,6 +509,9 @@ public sealed class LoraForgeApiServer : IDisposable
             service = "LoRA Forge API",
             version = ver,
             web_ui = true,
+            bind_host = _bindHostLabel,
+            bind_port = BoundPort,
+            reachable_urls = GetReachableUrls(),
             os = RuntimeInformation.OSDescription,
             uptime_seconds = Math.Round((DateTimeOffset.UtcNow - _startedAtUtc).TotalSeconds, 1),
             cpu_logical_cores = Environment.ProcessorCount,
@@ -454,18 +538,16 @@ public sealed class LoraForgeApiServer : IDisposable
         return ms.ToArray();
     }
 
-    private static async Task WriteWebUiHtmlAsync(HttpListenerResponse res, CancellationToken ct)
+    private static Task WriteWebUiHtmlAsync(Stream stream, CancellationToken ct)
     {
-        byte[] bytes = EmbeddedWebUiBytes.Value;
-        res.StatusCode = 200;
-        res.ContentType = "text/html; charset=utf-8";
-        res.Headers["X-Frame-Options"] = "DENY";
-        res.Headers["Referrer-Policy"] = "no-referrer";
-        res.Headers["Content-Security-Policy"] =
-            "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'";
-        res.ContentLength64 = bytes.Length;
-        await res.OutputStream.WriteAsync(bytes, ct).ConfigureAwait(false);
-        res.OutputStream.Close();
+        var extra = new Dictionary<string, string>
+        {
+            ["X-Frame-Options"] = "DENY",
+            ["Referrer-Policy"] = "no-referrer",
+            ["Content-Security-Policy"] =
+                "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'"
+        };
+        return WriteRawResponseAsync(stream, 200, "text/html; charset=utf-8", EmbeddedWebUiBytes.Value, extra, ct);
     }
 
     private static object BuildLicensePayload() => new
@@ -909,17 +991,21 @@ public sealed class LoraForgeApiServer : IDisposable
         return job;
     }
 
-    private static async Task StreamJobEventsAsync(HttpListenerResponse res, JobRecord job, CancellationToken ct)
+    private static async Task StreamJobEventsAsync(Stream stream, JobRecord job, CancellationToken ct)
     {
-        res.StatusCode = 200;
-        res.ContentType = "text/event-stream; charset=utf-8";
-        res.Headers["Connection"] = "keep-alive";
-        res.SendChunked = true;
+        byte[] hdr = Encoding.ASCII.GetBytes(
+            "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: text/event-stream; charset=utf-8\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "Connection: close\r\n\r\n");
+        await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
 
         var (backlog, sub, alreadyDone) = job.Subscribe();
         try
         {
-            await using var writer = new StreamWriter(res.OutputStream, Utf8NoBom, 4096, leaveOpen: false);
+            await using var writer = new StreamWriter(stream, Utf8NoBom, 4096, leaveOpen: true);
             foreach (string line in backlog)
             {
                 await WriteSseEventAsync(writer, "log", new { line }).ConfigureAwait(false);
@@ -1003,51 +1089,258 @@ public sealed class LoraForgeApiServer : IDisposable
         };
     }
 
-    private async Task<JsonDocument> ReadJsonBodyAsync(HttpListenerRequest req, CancellationToken ct)
+    private static JsonDocument ParseJsonBody(byte[] body)
     {
-        if (req.ContentLength64 > _options.MaxRequestBodyBytes)
+        if (body.Length == 0) return JsonDocument.Parse("{}");
+        return JsonDocument.Parse(body);
+    }
+
+    private static async Task<RawHttpRequest?> ReadHttpRequestAsync(Stream stream, int maxBodyBytes, CancellationToken ct)
+    {
+        using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        headerCts.CancelAfter(TimeSpan.FromSeconds(15));
+
+        byte[] scratch = new byte[4096];
+        using var headerBuf = new MemoryStream();
+        int headerEnd = -1;
+
+        while (headerEnd < 0)
         {
-            throw new RequestTooLargeException($"Request body exceeds maximum allowed size ({_options.MaxRequestBodyBytes} bytes).");
+            int n = await stream.ReadAsync(scratch, headerCts.Token).ConfigureAwait(false);
+            if (n <= 0)
+            {
+                if (headerBuf.Length == 0) return null;
+                throw new BadHttpRequestException("Connection closed before HTTP headers completed.");
+            }
+            if (headerBuf.Length + n > MaxHeaderBytes)
+            {
+                throw new BadHttpRequestException("HTTP request headers exceed maximum allowed size.");
+            }
+            headerBuf.Write(scratch, 0, n);
+            headerEnd = FindHeaderTerminator(headerBuf.GetBuffer(), (int)headerBuf.Length);
         }
 
-        using var ms = new MemoryStream();
-        byte[] buf = new byte[8192];
-        int total = 0;
+        byte[] all = headerBuf.GetBuffer();
+        int totalRead = (int)headerBuf.Length;
+        string headerText = Encoding.ASCII.GetString(all, 0, headerEnd);
+        string[] lines = headerText.Split("\r\n", StringSplitOptions.None);
+        if (lines.Length == 0 || string.IsNullOrWhiteSpace(lines[0]))
+        {
+            throw new BadHttpRequestException("Malformed HTTP request line.");
+        }
+
+        string[] reqParts = lines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (reqParts.Length < 2)
+        {
+            throw new BadHttpRequestException("Malformed HTTP request line.");
+        }
+
+        string method = reqParts[0].ToUpperInvariant();
+        string rawTarget = reqParts[1];
+        int qIdx = rawTarget.IndexOf('?');
+        string rawPath = qIdx >= 0 ? rawTarget[..qIdx] : rawTarget;
+        string decodedPath;
+        try { decodedPath = Uri.UnescapeDataString(rawPath); }
+        catch { decodedPath = rawPath; }
+        string path = decodedPath.TrimEnd('/');
+        if (path.Length == 0) path = "/";
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 1; i < lines.Length; i++)
+        {
+            int colon = lines[i].IndexOf(':');
+            if (colon <= 0) continue;
+            string name = lines[i][..colon].Trim();
+            string val = lines[i][(colon + 1)..].Trim();
+            headers[name] = val;
+        }
+
+        if (headers.TryGetValue("Expect", out string? expect) &&
+            expect.Contains("100-continue", StringComparison.OrdinalIgnoreCase))
+        {
+            byte[] cont = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
+            await stream.WriteAsync(cont, ct).ConfigureAwait(false);
+            await stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+
+        int bodyOffset = headerEnd + 4;
+        int leftoverLen = totalRead - bodyOffset;
+        byte[] leftover = leftoverLen > 0 ? all[bodyOffset..totalRead] : Array.Empty<byte>();
+
+        byte[] body;
+        if (headers.TryGetValue("Transfer-Encoding", out string? te) &&
+            te.Contains("chunked", StringComparison.OrdinalIgnoreCase))
+        {
+            body = await ReadChunkedBodyAsync(stream, leftover, maxBodyBytes, ct).ConfigureAwait(false);
+        }
+        else if (headers.TryGetValue("Content-Length", out string? clStr) &&
+                 long.TryParse(clStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long contentLength))
+        {
+            if (contentLength < 0) throw new BadHttpRequestException("Invalid negative Content-Length.");
+            if (contentLength > maxBodyBytes)
+            {
+                throw new RequestTooLargeException($"Request body exceeds maximum allowed size ({maxBodyBytes} bytes).");
+            }
+            body = await ReadFixedBodyAsync(stream, leftover, (int)contentLength, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            body = Array.Empty<byte>();
+        }
+
+        return new RawHttpRequest(method, path, headers, body);
+    }
+
+    private static int FindHeaderTerminator(byte[] buf, int len)
+    {
+        for (int i = 0; i <= len - 4; i++)
+        {
+            if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n')
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static async Task<byte[]> ReadFixedBodyAsync(Stream stream, byte[] leftover, int length, CancellationToken ct)
+    {
+        if (length == 0) return Array.Empty<byte>();
+        byte[] result = new byte[length];
+        int copied = Math.Min(leftover.Length, length);
+        if (copied > 0) Buffer.BlockCopy(leftover, 0, result, 0, copied);
+        int offset = copied;
+        while (offset < length)
+        {
+            int n = await stream.ReadAsync(result.AsMemory(offset, length - offset), ct).ConfigureAwait(false);
+            if (n <= 0) throw new BadHttpRequestException("Unexpected EOF while reading HTTP request body.");
+            offset += n;
+        }
+        return result;
+    }
+
+    private static async Task<byte[]> ReadChunkedBodyAsync(Stream stream, byte[] leftover, int maxBodyBytes, CancellationToken ct)
+    {
+        using var bodyOut = new MemoryStream();
+        var pending = new Queue<byte>(leftover);
+        byte[] buf = new byte[4096];
+
+        async Task<byte?> ReadByteAsync()
+        {
+            if (pending.Count == 0)
+            {
+                int n = await stream.ReadAsync(buf, ct).ConfigureAwait(false);
+                if (n <= 0) return null;
+                for (int i = 0; i < n; i++) pending.Enqueue(buf[i]);
+            }
+            return pending.Dequeue();
+        }
+
+        async Task<string> ReadLineAsync()
+        {
+            var sb = new StringBuilder();
+            while (true)
+            {
+                byte? b = await ReadByteAsync().ConfigureAwait(false);
+                if (b is null) throw new BadHttpRequestException("Unexpected EOF in chunked request body.");
+                if (b == (byte)'\n') break;
+                if (b != (byte)'\r') sb.Append((char)b.Value);
+                if (sb.Length > 1024) throw new BadHttpRequestException("Chunk header line too long.");
+            }
+            return sb.ToString();
+        }
+
         while (true)
         {
-            int n = await req.InputStream.ReadAsync(buf, ct).ConfigureAwait(false);
-            if (n <= 0) break;
-            total += n;
-            if (total > _options.MaxRequestBodyBytes)
+            string sizeLine = await ReadLineAsync().ConfigureAwait(false);
+            int semi = sizeLine.IndexOf(';');
+            if (semi >= 0) sizeLine = sizeLine[..semi];
+            if (!int.TryParse(sizeLine.Trim(), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int chunkSize) || chunkSize < 0)
             {
-                throw new RequestTooLargeException($"Request body exceeds maximum allowed size ({_options.MaxRequestBodyBytes} bytes).");
+                throw new BadHttpRequestException("Invalid chunk size in Transfer-Encoding: chunked request.");
             }
-            ms.Write(buf, 0, n);
+            if (chunkSize == 0) break;
+            if (bodyOut.Length + chunkSize > maxBodyBytes)
+            {
+                throw new RequestTooLargeException($"Request body exceeds maximum allowed size ({maxBodyBytes} bytes).");
+            }
+            for (int i = 0; i < chunkSize; i++)
+            {
+                byte? b = await ReadByteAsync().ConfigureAwait(false);
+                if (b is null) throw new BadHttpRequestException("Unexpected EOF in chunk payload.");
+                bodyOut.WriteByte(b.Value);
+            }
+            _ = await ReadLineAsync().ConfigureAwait(false); // trailing CRLF
         }
-
-        if (total == 0)
-        {
-            return JsonDocument.Parse("{}");
-        }
-        return JsonDocument.Parse(ms.ToArray());
+        return bodyOut.ToArray();
     }
 
-    private static async Task WriteJsonAsync(HttpListenerResponse res, int statusCode, object payload, CancellationToken ct)
+    private static async Task WriteRawResponseAsync(
+        Stream stream,
+        int statusCode,
+        string contentType,
+        byte[] body,
+        IDictionary<string, string>? extraHeaders,
+        CancellationToken ct)
+    {
+        var sb = new StringBuilder(256);
+        sb.Append("HTTP/1.1 ").Append(statusCode).Append(' ').Append(ReasonPhrase(statusCode)).Append("\r\n");
+        sb.Append("Content-Type: ").Append(contentType).Append("\r\n");
+        sb.Append("Content-Length: ").Append(body.Length).Append("\r\n");
+        sb.Append("X-Content-Type-Options: nosniff\r\n");
+        sb.Append("Cache-Control: no-store\r\n");
+        sb.Append("Connection: close\r\n");
+        if (extraHeaders is not null)
+        {
+            foreach (var kv in extraHeaders)
+            {
+                sb.Append(kv.Key).Append(": ").Append(kv.Value).Append("\r\n");
+            }
+        }
+        sb.Append("\r\n");
+        byte[] headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
+        await stream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
+        if (body.Length > 0)
+        {
+            await stream.WriteAsync(body, ct).ConfigureAwait(false);
+        }
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private static string ReasonPhrase(int code) => code switch
+    {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        _ => "Status"
+    };
+
+    private static Task WriteJsonAsync(
+        Stream stream,
+        int statusCode,
+        object payload,
+        CancellationToken ct,
+        IDictionary<string, string>? extraHeaders = null)
     {
         byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload, JsonOpts) + "\n");
-        res.StatusCode = statusCode;
-        res.ContentType = "application/json; charset=utf-8";
-        res.ContentLength64 = bytes.Length;
-        await res.OutputStream.WriteAsync(bytes, ct).ConfigureAwait(false);
-        res.OutputStream.Close();
+        return WriteRawResponseAsync(stream, statusCode, "application/json; charset=utf-8", bytes, extraHeaders, ct);
     }
 
-    private static Task WriteErrorAsync(HttpListenerResponse res, int statusCode, string message, CancellationToken ct) =>
-        WriteJsonAsync(res, statusCode, new { error = message, status = statusCode }, ct);
+    private static Task WriteErrorAsync(
+        Stream stream,
+        int statusCode,
+        string message,
+        CancellationToken ct,
+        IDictionary<string, string>? extraHeaders = null) =>
+        WriteJsonAsync(stream, statusCode, new { error = message, status = statusCode }, ct, extraHeaders);
 
-    private static async Task SafeWriteErrorAsync(HttpListenerResponse res, int statusCode, string message, CancellationToken ct)
+    private static async Task SafeWriteErrorAsync(Stream stream, int statusCode, string message, CancellationToken ct)
     {
-        try { await WriteErrorAsync(res, statusCode, message, ct).ConfigureAwait(false); }
+        try { await WriteErrorAsync(stream, statusCode, message, ct).ConfigureAwait(false); }
         catch { }
     }
 
@@ -1113,6 +1406,8 @@ public sealed class LoraForgeApiServer : IDisposable
     }
 
     private sealed class RequestTooLargeException(string message) : Exception(message);
+    private sealed class BadHttpRequestException(string message) : Exception(message);
+    private sealed record RawHttpRequest(string Method, string Path, Dictionary<string, string> Headers, byte[] Body);
 
     private sealed record SseEvent(string EventType, object Payload);
 

@@ -755,22 +755,37 @@ public static class Program
 
     private static async Task<int> RunServeAsync(string[] args)
     {
-        string host = GetStringArg(args, "--host", "127.0.0.1");
-        int port = GetIntArg(args, "--port", 7865);
-        string? apiKey = GetStringArg(args, "--api-key", "");
-        if (string.IsNullOrWhiteSpace(apiKey))
+        if (HasFlag(args, "--list-ips"))
         {
-            apiKey = Environment.GetEnvironmentVariable("LORAFORGE_API_KEY");
+            Console.WriteLine("Detected Bindable Network Addresses:");
+            foreach (var addr in ServerConfigStore.EnumerateBindableAddresses())
+            {
+                Console.WriteLine($"  {addr.Address,-16} [{addr.Category,-8}] {addr.Label}");
+            }
+            Console.WriteLine($"Config file: {ServerConfigStore.GetDefaultConfigPath()}");
+            return 0;
         }
+
+        string? cliHost = HasFlag(args, "--host") ? GetStringArg(args, "--host", "") : null;
+        int? cliPort = HasFlag(args, "--port") ? GetIntArg(args, "--port", 7865) : null;
+        string? cliApiKey = HasFlag(args, "--api-key") ? GetStringArg(args, "--api-key", "") : null;
         bool allowInsecureRemote = HasFlag(args, "--allow-insecure-remote");
+        bool saveConfig = HasFlag(args, "--save-config");
         bool openBrowser = HasFlag(args, "--open");
+
+        LoraForgeServerConfig cfg = ServerConfigStore.ResolveEffective(cliHost, cliPort, cliApiKey, allowInsecureRemote);
+        if (saveConfig)
+        {
+            string savedPath = ServerConfigStore.Save(cfg);
+            Console.WriteLine($"[API] Saved server network settings -> {savedPath}");
+        }
 
         using var server = new LoraForgeApiServer(new LoraForgeApiServerOptions
         {
-            Host = host,
-            Port = port,
-            ApiKey = string.IsNullOrWhiteSpace(apiKey) ? null : apiKey,
-            AllowInsecureRemote = allowInsecureRemote
+            Host = cfg.Host,
+            Port = cfg.Port,
+            ApiKey = cfg.ApiKey,
+            AllowInsecureRemote = cfg.AllowInsecureRemote
         });
 
         using var cts = new CancellationTokenSource();
@@ -784,9 +799,13 @@ public static class Program
         try
         {
             server.Start(cts.Token);
-            Console.WriteLine($"LoRA Forge Web UI + HTTP REST/SSE Server listening on {server.BaseUrl}");
-            Console.WriteLine($"  Web UI : {server.BaseUrl}/");
-            Console.WriteLine($"  Auth   : {(string.IsNullOrWhiteSpace(apiKey) ? "Disabled (loopback only)" : "Bearer token required")}");
+            Console.WriteLine($"LoRA Forge Web Studio + HTTP REST/SSE Server listening on {server.BindHost}:{server.BoundPort}");
+            foreach (string u in server.GetReachableUrls())
+            {
+                Console.WriteLine($"  Web UI : {u}");
+            }
+            Console.WriteLine($"  Config : {ServerConfigStore.GetDefaultConfigPath()}");
+            Console.WriteLine($"  Auth   : {(string.IsNullOrWhiteSpace(cfg.ApiKey) ? "Disabled (loopback only)" : "Bearer token required")}");
             Console.WriteLine("  Routes : GET /, /api/health, /api/license, /api/jobs, /api/jobs/{id}/events (SSE), /api/jobs/{id}/sample");
             Console.WriteLine("           POST /api/scan, /api/video/scan, /api/tags/analyze, /api/tags/apply, /api/emit, /api/inspect, /api/convert, /api/haven/check, /api/haven/render");
             Console.WriteLine("           POST /api/jobs/prep, /api/jobs/wd14, /api/jobs/caption, /api/jobs/train-cpu, /api/jobs/video-caption, /api/jobs/video-prep, /api/jobs/{id}/stop");
@@ -841,7 +860,7 @@ public static class Program
               inspect     <adapter.safetensors> [--write-sidecar] [--trigger word]
               convert     <in.safetensors> <out.safetensors> [--arch sd15|sdxl|ponyxl|flux1] [--alpha 16] [--trigger word]
               haven-check [--url http://127.0.0.1:1234]
-              serve       [--host 127.0.0.1] [--port 7865] [--api-key secret] [--allow-insecure-remote]
+              serve       [--host 127.0.0.1|vpn_ip|0.0.0.0] [--port 7865] [--api-key secret] [--save-config] [--list-ips] [--open] [--allow-insecure-remote]
               --version   Show version and copyright metadata
               --license   Show AGPLv3 / Commercial / Resell license notices & source URL
             """);
@@ -850,7 +869,7 @@ public static class Program
     private static void PrintVersion()
     {
         var asm = typeof(Program).Assembly;
-        string ver = asm.GetName().Version?.ToString(3) ?? "0.3.0";
+        string ver = asm.GetName().Version?.ToString(3) ?? "0.4.0";
         Console.WriteLine($"LoRA Forge v{ver}");
         Console.WriteLine("Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.");
         Console.WriteLine("License: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial (run --license for details)");

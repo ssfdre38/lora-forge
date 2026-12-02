@@ -16,16 +16,19 @@ LoRA Forge eliminates fragile local Python web UIs and manual folder-prep hacks 
 - **Local CPU Baseline, CUDA GPU & Multi-Chip Cloud TPU Emitters (Haven-Native Export)**: Supports **zero-GPU local CPU baseline training** (`--backend cpu` / `train-cpu` using isolated private PyTorch CPU venv, two-phase VAE/text-encoder disk pre-caching, Min-SNR-γ 5.0, noise offset, 10% CFG caption dropout, opt-in 64px aspect-ratio bucketing, step checkpointing + atomic auto-resume + graceful Stop & Save, **fixed-seed visual checkpoint sampling** `--sample-prompt` with live Tab 4 preview thumbnail, physical-core thread tuning, bf16/oneDNN autocast, and local `.safetensors` checkpoint loading), validated CUDA `sd-scripts` / `musubi-tuner` runners, and multi-chip `xmp.spawn` + `MpDeviceLoader` `bf16` `torch_xla` TPU scripts — all exporting **Haven Diffusion / `stable-diffusion.cpp`-native** `.safetensors` checkpoints with `.alpha` scalars and `.json` sidecars.
 - **Video LoRA Studio (Wan 2.1 / Wan 2.2 / LTX-2.x)**: Dedicated video clip auditor (`MP4`, `WebM`, `MOV`, `MKV`, `GIF`, `APNG`, animated `WebP` via `ffprobe` + binary fallback), 16px-aligned `ffmpeg` H.264/FPS/frame-count staging with audio stripping (`videos/` + `metadata.jsonl` + `musubi-tuner` `dataset_video.toml`), multi-keyframe WD14 consensus & VLM video auto-captioning, CUDA `musubi-tuner` + multi-chip Cloud TPU `torch_xla` emitters, and Wan/LTX SafeTensors inspection & PEFT→Haven conversion.
 - **SafeTensors Audit, PEFT→Haven Converter & Live Haven Bridge**: Reads LoRA rank, alpha, recommended weight, tensor-key architecture, triggers, and top tags; flags raw PEFT `base_model.model.*` compatibility issues and fixes them in milliseconds via streaming zero-RAM binary conversion (`lora-forge convert`); supports `.loraforge.json` project profiles, one-click Haven `.json` sidecar deployment, and live `sd-server` `/api/telemetry` probing (with arch & compatibility badges) + smoke-test rendering (`Save PNG...`).
-- **Embedded Headless Web Studio & REST/SSE Daemon (`lora-forge serve`)**: Zero-npm, dark-theme browser workbench embedded directly inside the `lora-forge` binary (`GET /` with strict CSP + `X-Frame-Options: DENY`), exposing all 6 pipeline stages on Linux GPU boxes, headless Windows servers, and Cloud TPU hosts over SSH — with live SSE log streaming (`/api/jobs/{id}/events`), live checkpoint sample preview streaming (`/api/jobs/{id}/sample`), graceful Stop & Save (`/api/jobs/{id}/stop`), Haven Diffusion live rendering (`/api/haven/render`), loopback-first Bearer authentication, and AGPLv3 Section 13 `/api/health` + `/api/license` notices.
-- **Native Installers & Portable Releases**: Automated GitHub Releases ship a **Windows Inno Setup installer** (`LoraForge-Setup-vX.Y.Z-win-x64.exe` with Start Menu shortcuts, `PATH` setup, `.loraforge.json` association & clean uninstaller), portable self-contained archives (`win-x64.zip` & `linux-x64.tar.gz` + `SHA256SUMS.txt`), and checksum-verified 1-line installers (`scripts/install.ps1` and `scripts/install.sh --systemd`).
+- **Embedded Headless Web Studio & REST/SSE Daemon (`lora-forge serve`)**: Zero-npm, dark-theme browser workbench embedded directly inside the `lora-forge` binary (`GET /` with strict CSP + `X-Frame-Options: DENY`), powered by a zero-NuGet `TcpListener` HTTP/1.1 + SSE server that binds **any custom IP (local LAN, NetBird/Tailscale/WireGuard VPN, or `0.0.0.0`) and custom port with zero Windows Administrator / `netsh urlacl` friction**. Includes persistent `server.json` settings (`--save-config`, `--list-ips`, `LORAFORGE_HOST` / `LORAFORGE_PORT` / `LORAFORGE_API_KEY`), an in-app **Web UI Server** settings & live start/stop modal in the WPF desktop app, live SSE log streaming (`/api/jobs/{id}/events`), live checkpoint sample preview streaming (`/api/jobs/{id}/sample`), graceful Stop & Save (`/api/jobs/{id}/stop`), Haven Diffusion live rendering (`/api/haven/render`), loopback-first Bearer authentication, and AGPLv3 Section 13 `/api/health` + `/api/license` notices.
+- **Native Installers & Portable Releases**: Automated GitHub Releases ship a **Windows Inno Setup installer** (`LoraForge-Setup-vX.Y.Z-win-x64.exe` with custom Web UI IP/port/API key wizard, Start Menu shortcuts, `PATH` setup, `.loraforge.json` association & clean uninstaller), portable self-contained archives (`win-x64.zip` & `linux-x64.tar.gz` + `SHA256SUMS.txt`), and checksum-verified 1-line installers (`scripts/install.ps1` and `scripts/install.sh --systemd`).
 
 ## Install
 
 ### Windows (Desktop Workbench + CLI + Web UI)
-- **Installer (Recommended)**: Download `LoraForge-Setup-vX.Y.Z-win-x64.exe` from [GitHub Releases](https://github.com/ssfdre38/lora-forge/releases) — installs `LoraForge.exe` (WPF Studio), `lora-forge.exe` (CLI/Web UI), Start Menu shortcuts, and `PATH` automatically (no `.NET` SDK required).
+- **Installer (Recommended)**: Download `LoraForge-Setup-vX.Y.Z-win-x64.exe` from [GitHub Releases](https://github.com/ssfdre38/lora-forge/releases) — installs `LoraForge.exe` (WPF Studio), `lora-forge.exe` (CLI/Web UI), optional custom Web UI IP/port/API key configuration (`%LOCALAPPDATA%\LoraForge\server.json`), Start Menu shortcuts, and `PATH` automatically (no `.NET` SDK required).
 - **PowerShell 1-Liner**:
   ```powershell
   irm https://raw.githubusercontent.com/ssfdre38/lora-forge/main/scripts/install.ps1 | iex
+
+  # Or configure a custom VPN/LAN IP & port during install:
+  # .\install.ps1 -BindHost 100.64.0.10 -Port 8865 -ApiKey "my-secret-token"
   ```
 - **Portable ZIP**: Download `LoraForge-vX.Y.Z-win-x64.zip` and double-click `LoraForge.exe`.
 
@@ -37,11 +40,19 @@ curl -fsSL https://raw.githubusercontent.com/ssfdre38/lora-forge/main/scripts/in
 # Or install AND start a persistent user systemd service on http://127.0.0.1:7865/
 curl -fsSL https://raw.githubusercontent.com/ssfdre38/lora-forge/main/scripts/install.sh | bash -s -- --systemd
 
-# Launch the Headless Web UI manually (add --open on desktop, or forward over SSH on a server)
-lora-forge serve --host 127.0.0.1 --port 7865
-# Remote server SSH tunnel:
+# Or bind directly to a VPN / LAN IP (e.g. NetBird / Tailscale / WireGuard) and custom port:
+curl -fsSL https://raw.githubusercontent.com/ssfdre38/lora-forge/main/scripts/install.sh | bash -s -- --systemd --host 100.64.0.10 --port 8865 --api-key "my-secret-token"
+
+# Discover detected local / LAN / VPN IP addresses and save custom bind settings to server.json:
+lora-forge serve --list-ips
+lora-forge serve --host 100.64.0.10 --port 8865 --api-key "my-secret-token" --save-config
+lora-forge serve   # Automatically reuses saved server.json (CLI > env > server.json > 127.0.0.1:7865)
+
+# Or keep 127.0.0.1 and forward over SSH:
 ssh -L 7865:127.0.0.1:7865 user@your-gpu-server   # then open http://127.0.0.1:7865/
 ```
+
+> **Desktop App Custom Server Settings**: Click **Web UI Server** in the top titlebar of `LoraForge.exe` to pick any detected local/LAN/VPN IP, set a custom port, generate a CSPRNG Bearer API key, save `server.json`, and Start/Stop the embedded Web Studio live.
 
 ## Quick Start (From Source)
 

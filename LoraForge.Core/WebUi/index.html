@@ -814,7 +814,7 @@ tr:hover td { background: #1E2638; }
         (h.auth_required && !state.apiKey ? 'AUTH REQUIRED' : 'ONLINE') + ' • v' + (h.version || '0.3.0') + ' • ' + (h.cpu_logical_cores || '?') + 'T'
       ));
       $('footerVer').textContent = 'v' + (h.version || '0.3.0') + ' • © 2026 Daniel Elliott / Barrer Software';
-      $('statusMeta').textContent = (h.os || '') + ' | active jobs: ' + (h.active_jobs || 0);
+      $('statusMeta').textContent = (h.bind_host ? (h.bind_host + ':' + h.bind_port + ' | ') : '') + (h.os || '') + ' | active jobs: ' + (h.active_jobs || 0);
       if (h.auth_required && !state.apiKey) openModal('authModal');
     } catch {
       pill.className = 'pill err';
