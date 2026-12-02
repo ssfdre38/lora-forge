@@ -328,7 +328,8 @@ public sealed record HavenLoraInfo(
     string Name,
     string? BaseArch,
     double RecommendedWeight,
-    IReadOnlyList<string> Triggers);
+    IReadOnlyList<string> Triggers,
+    bool? Compatible = null);
 
 /// <summary>Options for streaming binary PEFT -> Haven/sd.cpp SafeTensors LoRA conversion.</summary>
 public sealed record SafeTensorsConversionOptions

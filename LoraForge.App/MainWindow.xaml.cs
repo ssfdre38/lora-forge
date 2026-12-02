@@ -1616,14 +1616,19 @@ public partial class MainWindow : Window
             var sb = new StringBuilder();
             sb.AppendLine($"ONLINE: {snap.ServerUrl}");
             sb.AppendLine($"Model : {snap.ActiveModel ?? "N/A"} ({snap.ActiveArchitecture ?? "?"})");
-            sb.AppendLine($"LoRAs : {snap.DiscoveredLoras.Count:N0} discovered");
+            int compatCount = snap.DiscoveredLoras.Count(l => l.Compatible == true);
+            string compatSummary = snap.DiscoveredLoras.Any(l => l.Compatible.HasValue)
+                ? $" ({compatCount:N0} compatible)"
+                : "";
+            sb.AppendLine($"LoRAs : {snap.DiscoveredLoras.Count:N0} discovered{compatSummary}");
 
             string? inspectedStem = _lastInspection is not null ? Path.GetFileNameWithoutExtension(_lastInspection.FilePath) : null;
             foreach (var l in snap.DiscoveredLoras)
             {
                 bool match = inspectedStem is not null && l.Name.Contains(inspectedStem, StringComparison.OrdinalIgnoreCase);
                 string trigs = l.Triggers.Count > 0 ? string.Join(", ", l.Triggers) : "none";
-                sb.AppendLine($"{(match ? "* " : "  ")}{l.Name} [{l.BaseArch ?? "?"}] wt={l.RecommendedWeight:0.00} ({trigs})");
+                string archTag = $"{l.BaseArch ?? "?"}{(l.Compatible == false ? " !" : "")}";
+                sb.AppendLine($"{(match ? "* " : "  ")}{l.Name} [{archTag}] wt={l.RecommendedWeight:0.00} ({trigs})");
             }
             HavenTelemetryBox.Text = sb.ToString();
             StatusText.Text = $"Connected to Haven Diffusion ({snap.DiscoveredLoras.Count:N0} LoRAs live).";

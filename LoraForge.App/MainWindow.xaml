@@ -958,7 +958,7 @@
                                             <Button x:Name="ProbeHavenBtn" Grid.Column="1" Content="Probe Haven" Style="{StaticResource SecondaryBtn}" Click="ProbeHaven_Click"/>
                                         </Grid>
 
-                                        <TextBox x:Name="HavenTelemetryBox" IsReadOnly="True" AcceptsReturn="True" Height="115" VerticalScrollBarVisibility="Auto" Background="#0F131C" FontFamily="Consolas" FontSize="11" Margin="0,0,0,10" Text="Click 'Probe Haven' to verify live sd-server LoRA discovery."/>
+                                        <TextBox x:Name="HavenTelemetryBox" IsReadOnly="True" AcceptsReturn="True" Height="115" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Background="#0F131C" FontFamily="Consolas" FontSize="11" Margin="0,0,0,10" Text="Click 'Probe Haven' to verify live sd-server LoRA discovery."/>
 
                                         <TextBlock Text="Smoke-Test Prompt &amp; LoRA Weight" Foreground="#94A3B8" FontSize="11" Margin="0,0,0,4"/>
                                         <Grid Margin="0,0,0,8">

@@ -81,8 +81,14 @@ public static class HavenBridgeClient
                 {
                     if (el.ValueKind != JsonValueKind.Object) continue;
                     string name = TryGetString(el, "name") ?? TryGetString(el, "id") ?? "(unnamed)";
-                    string? baseArch = TryGetString(el, "base_arch");
+                    string? baseArch = TryGetString(el, "base_arch")
+                        ?? TryGetString(el, "arch")
+                        ?? TryGetString(el, "architecture");
                     double recWeight = el.TryGetProperty("recommended_weight", out var rw) && rw.TryGetDouble(out double w) ? w : 0.8;
+                    bool? compatible = el.TryGetProperty("compatible", out var cmp) &&
+                        (cmp.ValueKind == JsonValueKind.True || cmp.ValueKind == JsonValueKind.False)
+                        ? cmp.GetBoolean()
+                        : null;
 
                     var triggers = new List<string>();
                     if (el.TryGetProperty("triggers", out var trArr) && trArr.ValueKind == JsonValueKind.Array)
@@ -96,7 +102,7 @@ public static class HavenBridgeClient
                         }
                     }
 
-                    loras.Add(new HavenLoraInfo(name, baseArch, recWeight, triggers));
+                    loras.Add(new HavenLoraInfo(name, baseArch, recWeight, triggers, compatible));
                 }
             }
 
@@ -172,5 +178,8 @@ public static class HavenBridgeClient
     }
 
     private static string? TryGetString(JsonElement el, string prop) =>
-        el.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        el.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(v.GetString())
+            ? v.GetString()
+            : null;
 }

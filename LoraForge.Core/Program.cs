@@ -524,11 +524,17 @@ public static class Program
 
         Console.WriteLine($"Haven Diffusion Online: {snap.ServerUrl}");
         Console.WriteLine($"  Active Checkpoint   : {snap.ActiveModel ?? "N/A"} ({snap.ActiveArchitecture ?? "?"})");
-        Console.WriteLine($"  Discovered LoRAs    : {snap.DiscoveredLoras.Count:N0}");
+        int compatCount = snap.DiscoveredLoras.Count(l => l.Compatible == true);
+        string compatNote = snap.DiscoveredLoras.Any(l => l.Compatible.HasValue)
+            ? $" ({compatCount:N0} compatible)"
+            : "";
+        Console.WriteLine($"  Discovered LoRAs    : {snap.DiscoveredLoras.Count:N0}{compatNote}");
         foreach (var l in snap.DiscoveredLoras)
         {
             string trigs = l.Triggers.Count > 0 ? string.Join(", ", l.Triggers) : "none";
-            Console.WriteLine($"    - {l.Name,-34} [{l.BaseArch ?? "?",-5}] wt={l.RecommendedWeight:0.00} triggers=({trigs})");
+            string archLabel = l.BaseArch ?? "?";
+            string compatTag = l.Compatible == false ? " [mismatch]" : "";
+            Console.WriteLine($"    - {l.Name,-34} [{archLabel,-5}] wt={l.RecommendedWeight:0.00} triggers=({trigs}){compatTag}");
         }
         return 0;
     }

@@ -764,13 +764,15 @@ public static class TestRunner
         var telemetryHandler = new MockVisionHandler(req =>
         {
             Assert(req.RequestUri!.AbsolutePath == "/api/telemetry", $"Unexpected telemetry path: {req.RequestUri}");
-            return """{"ok":true,"active_model":"RealVisXL.safetensors","active_arch":"sdxl","loras":[{"name":"my_lora_v1","base_arch":"sdxl","recommended_weight":0.85,"triggers":["my_tok"]}]}""";
+            return """{"ok":true,"active_model":"RealVisXL.safetensors","active_arch":"sdxl","loras":[{"name":"my_lora_v1","base_arch":"sdxl","recommended_weight":0.85,"triggers":["my_tok"]},{"name":"live_haven_lora","base_arch":"","arch":"sd15","compatible":false,"recommended_weight":0.8,"triggers":["concept_style"]}]}""";
         });
 
         var snap = await HavenBridgeClient.ProbeTelemetryAsync("http://127.0.0.1:1234", httpHandler: telemetryHandler);
         Assert(snap.IsReachable, "Expected reachable telemetry snapshot");
         Assert(snap.ActiveModel == "RealVisXL.safetensors", "ActiveModel mismatch");
-        Assert(snap.DiscoveredLoras.Count == 1 && snap.DiscoveredLoras[0].Name == "my_lora_v1", "Discovered LoRA mismatch");
+        Assert(snap.DiscoveredLoras.Count == 2, $"Expected 2 discovered LoRAs, got {snap.DiscoveredLoras.Count}");
+        Assert(snap.DiscoveredLoras[0].Name == "my_lora_v1" && snap.DiscoveredLoras[0].BaseArch == "sdxl" && snap.DiscoveredLoras[0].Compatible is null, "Legacy base_arch LoRA mismatch");
+        Assert(snap.DiscoveredLoras[1].Name == "live_haven_lora" && snap.DiscoveredLoras[1].BaseArch == "sd15" && snap.DiscoveredLoras[1].Compatible == false, "Live Haven arch/compatible parsing mismatch");
 
         byte[] expectedPng = MakeFakePng(64, 64, 7);
         string b64 = Convert.ToBase64String(expectedPng);
