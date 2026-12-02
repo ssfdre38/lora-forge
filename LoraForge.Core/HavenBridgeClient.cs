@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
+
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -12,13 +15,38 @@ public static class HavenBridgeClient
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
+    /// <summary>Validates that an endpoint URL uses http:// or https:// and returns its normalized base URI.</summary>
+    public static string ValidateHttpBaseUrl(string? serverUrl, string fallback = "http://127.0.0.1:1234")
+    {
+        string raw = string.IsNullOrWhiteSpace(serverUrl) ? fallback : serverUrl.Trim();
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out Uri? parsed) ||
+            (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new ArgumentException($"Invalid endpoint URL '{raw}'. Only http:// and https:// URLs are permitted.", nameof(serverUrl));
+        }
+        return raw.TrimEnd('/');
+    }
+
     /// <summary>Probes Haven Diffusion /api/telemetry to inspect active checkpoint and discovered LoRAs.</summary>
     public static async Task<HavenTelemetrySnapshot> ProbeTelemetryAsync(
         string serverUrl = "http://127.0.0.1:1234",
         CancellationToken ct = default,
         HttpMessageHandler? httpHandler = null)
     {
-        string baseUrl = (serverUrl ?? "http://127.0.0.1:1234").Trim().TrimEnd('/');
+        string baseUrl;
+        try
+        {
+            baseUrl = ValidateHttpBaseUrl(serverUrl);
+        }
+        catch (ArgumentException ex)
+        {
+            return new HavenTelemetrySnapshot
+            {
+                ServerUrl = (serverUrl ?? string.Empty).Trim(),
+                IsReachable = false,
+                ErrorMessage = ex.Message
+            };
+        }
         string uri = $"{baseUrl}/api/telemetry";
 
         using var http = httpHandler is null
@@ -103,7 +131,7 @@ public static class HavenBridgeClient
         CancellationToken ct = default,
         HttpMessageHandler? httpHandler = null)
     {
-        string baseUrl = (serverUrl ?? "http://127.0.0.1:1234").Trim().TrimEnd('/');
+        string baseUrl = ValidateHttpBaseUrl(serverUrl);
         string uri = $"{baseUrl}/v1/images/generations";
 
         using var http = httpHandler is null

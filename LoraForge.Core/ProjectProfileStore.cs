@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
+
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -19,7 +22,9 @@ public static class ProjectProfileStore
         Converters = { new JsonStringEnumConverter() }
     };
 
-    /// <summary>Writes a project file to disk as formatted JSON.</summary>
+    private const long MaxProfileFileBytes = 16L * 1024 * 1024;
+
+    /// <summary>Atomically writes a project file to disk as formatted JSON.</summary>
     public static void Save(string filePath, LoraForgeProjectFile project)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
@@ -34,10 +39,20 @@ public static class ProjectProfileStore
 
         var stamped = project with { SavedAtUtc = DateTimeOffset.UtcNow };
         string json = JsonSerializer.Serialize(stamped, SerializerOptions).Replace("\r\n", "\n") + "\n";
-        File.WriteAllText(fullPath, json, Utf8NoBom);
+        string tmpPath = $"{fullPath}.tmp.{Guid.NewGuid():N}";
+        try
+        {
+            File.WriteAllText(tmpPath, json, Utf8NoBom);
+            File.Move(tmpPath, fullPath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
     }
 
-    /// <summary>Loads a saved .loraforge.json project file from disk.</summary>
+    /// <summary>Loads a saved .loraforge.json project file from disk with size bounds validation.</summary>
     public static LoraForgeProjectFile Load(string filePath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
@@ -45,6 +60,12 @@ public static class ProjectProfileStore
         if (!File.Exists(fullPath))
         {
             throw new FileNotFoundException($"Project profile not found: {fullPath}");
+        }
+
+        long len = new FileInfo(fullPath).Length;
+        if (len > MaxProfileFileBytes)
+        {
+            throw new InvalidDataException($"Project profile exceeds maximum allowed size ({MaxProfileFileBytes / (1024 * 1024)} MB): {fullPath}");
         }
 
         string json = File.ReadAllText(fullPath);

@@ -29,9 +29,10 @@ You **must** execute a LoRA Forge Resell Commercial License before engaging in a
 Unless authorized in a signed Resell Commercial License Agreement:
 
 - **No Proprietary Repackaging:** You may **not** take `lora-forge` source code, compiled binaries, or emitted scripts and re-license or sell them as proprietary, closed-source, or source-restricted packages.
-- **No Unlicensed Marketplace Paywalls:** Listing or selling wrappers around `lora-forge` on closed skill marketplaces without full AGPLv3 compliance (including full corresponding source availability for the complete combined skill, wrapper, and hosted execution harness) is prohibited.
-- **No Copyright or Attribution Removal:** All `Copyright (C) 2026 Daniel Elliott / Barrer Software` headers, `LICENSE`, `COMMERCIAL_LICENSE.md`, `RESELL_COMMERCIAL_LICENSE.md`, and `NOTICE` disclosures must remain intact in every distribution.
+- **No Unlicensed Marketplace Paywalls or Proxy Metering:** Listing, selling, or metering wrappers around `lora-forge` (whether linked directly, invoked via CLI subprocess, containerized, or exposed via MCP / agent skills) on closed skill marketplaces or paywalled APIs without full AGPLv3 compliance (including full Corresponding Source availability for the complete combined skill, wrapper, and hosted execution harness under AGPLv3 Section 13) is prohibited.
+- **No Copyright, SPDX, or Attribution Removal (AGPLv3 Section 7 Preservation):** All `Copyright (C) 2026 Daniel Elliott / Barrer Software` and `SPDX-License-Identifier` source/script headers, binary assembly metadata, `LICENSE`, `COMMERCIAL_LICENSE.md`, `RESELL_COMMERCIAL_LICENSE.md`, and `NOTICE` disclosures must remain intact in every source and binary distribution.
 - **No Implied Endorsement or Trademark Hijacking:** You may not use the names `LoRA Forge`, `Barrer Software`, or `Haven Diffusion` in product titles, domain names, or marketplace listings in a manner that implies official authorship or endorsement by Daniel Elliott without prior written consent.
+- **User Output Clarity:** End users who run LoRA Forge to prepare their own datasets or train their own LoRA `.safetensors` adapters own their resulting datasets, captions, and trained model weights 100%; this resell license governs redistribution and commercial monetization of the LoRA Forge software, wrappers, and services themselves.
 
 ---
 

@@ -1,5 +1,9 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
+
 using System.Buffers.Binary;
 using System.Net;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using LoraForge.Core;
@@ -49,6 +53,7 @@ public static class TestRunner
             Test("VideoDatasetScanPrepAndKeyframeConsensus", () => TestVideoDatasetEngineAsync(tempRoot).GetAwaiter().GetResult());
             Test("VideoConfigEmittersAndSafeTensorsWanLtx", () => TestVideoEmittersAndSafeTensors(tempRoot));
             Test("LocalCpuBaselineEmittersAndProfileRoundTrip", () => TestLocalCpuBaselineEmitters(tempRoot));
+            Test("LicenseMetadataAndSecurityHardening", () => TestLicenseAndSecurityHardening(tempRoot));
         }
         finally
         {
@@ -1238,6 +1243,124 @@ public static class TestRunner
         ProjectProfileStore.Save(profPath, saved);
         var loaded = ProjectProfileStore.Load(profPath);
         Assert(loaded.Training.Backend == ComputeTarget.LocalCpu, "Expected LocalCpu backend roundtrip");
+    }
+
+    private static void TestLicenseAndSecurityHardening(string root)
+    {
+        // 1. Assembly PE copyright / company / SPDX metadata stamped via Directory.Build.props.
+        var coreAsm = typeof(TrainingConfigEmitter).Assembly;
+        string? company = coreAsm.GetCustomAttribute<AssemblyCompanyAttribute>()?.Company;
+        string? copyright = coreAsm.GetCustomAttribute<AssemblyCopyrightAttribute>()?.Copyright;
+        string? spdx = coreAsm.GetCustomAttributes<AssemblyMetadataAttribute>()
+            .FirstOrDefault(a => a.Key == "SPDX-License-Identifier")?.Value;
+        Assert(company == "Barrer Software", $"Expected Company='Barrer Software', got '{company}'");
+        Assert(copyright is not null && copyright.Contains("Daniel Elliott / Barrer Software", StringComparison.Ordinal),
+            $"Missing Barrer Software copyright attribute: '{copyright}'");
+        Assert(spdx == "AGPL-3.0-only OR LicenseRef-LoraForge-Commercial", $"Unexpected SPDX attribute: '{spdx}'");
+
+        // 2. Shell & Python injection neutralization in emitted CUDA / Cloud TPU / Local CPU bundles.
+        var hostileProfile = TrainingConfigEmitter.CreateDefaultProfile(BaseModelArch.Sd15, ComputeTarget.CloudTpuXla, "evil;rm -rf /", "tok'$(id)`uname`\"") with
+        {
+            BaseModelId = "org/model\"; $(whoami) `id`",
+            GcpProjectId = "my-proj; rm -rf /",
+            GcpZone = "us-central1-a$(evil)",
+            TpuAcceleratorType = "v6e-4`evil`",
+            GcsBucketUri = "gs://my-bucket/$(curl evil.test)",
+            MixedPrecision = "bf16; evil"
+        };
+        var tpuPlan = TrainingConfigEmitter.BuildPlan(hostileProfile);
+        string provSh = tpuPlan.EmittedFiles["provision_tpu.sh"];
+        Assert(provSh.Contains("SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial"), "Missing SPDX header in provision_tpu.sh");
+        Assert(!provSh.Contains("rm -rf /") && !provSh.Contains("$(evil)") && !provSh.Contains("$(curl"),
+            "Shell metacharacters were not stripped from GCP/GCS fields in provision_tpu.sh");
+        Assert(!provSh.Contains("--trigger 'tok'$(id)"), "Unescaped single-quote/subshell in remote --trigger");
+        Assert(tpuPlan.EmittedFiles["train_lora_tpu.py"].Contains("SPDX-License-Identifier"), "Missing SPDX header in train_lora_tpu.py");
+
+        var cudaPlan = TrainingConfigEmitter.BuildPlan(hostileProfile with { Backend = ComputeTarget.CudaSdScripts });
+        string cudaSh = cudaPlan.EmittedFiles["train_lora.sh"];
+        Assert(cudaSh.Contains("SPDX-License-Identifier"), "Missing SPDX header in train_lora.sh");
+        Assert(cudaSh.Contains("\\$(whoami)") && cudaSh.Contains("\\`id\\`"), "Expected escaped $() and backticks in CUDA bash script");
+        Assert(cudaSh.Contains("--mixed_precision=\"bf16\""), "Expected mixed_precision whitelisted to bf16");
+
+        var cpuPlan = TrainingConfigEmitter.BuildPlan(hostileProfile with { Backend = ComputeTarget.LocalCpu });
+        Assert(cpuPlan.EmittedFiles["train_lora_cpu.py"].Contains("SPDX-License-Identifier") &&
+               cpuPlan.EmittedFiles["run_cpu.ps1"].Contains("SPDX-License-Identifier") &&
+               cpuPlan.EmittedFiles["run_cpu.sh"].Contains("SPDX-License-Identifier"),
+            "Missing SPDX header in Local CPU bundle scripts");
+        Assert(Wd14Tagger.EmitWorkerScript().Contains("SPDX-License-Identifier"), "Missing SPDX header in WD14 worker script");
+
+        // 3. Path traversal rejection in WritePlanToDirectory.
+        var traversalPlan = new TrainingPlan
+        {
+            EffectiveBatchSize = 1,
+            StepsPerEpoch = 1,
+            TotalSteps = 1,
+            EstimatedVramGb = 1,
+            EmittedFiles = new Dictionary<string, string> { ["..\\escaped.txt"] = "nope" }
+        };
+        bool blockedTraversal = false;
+        try
+        {
+            TrainingConfigEmitter.WritePlanToDirectory(traversalPlan, Path.Combine(root, "safe_out"));
+        }
+        catch (InvalidOperationException)
+        {
+            blockedTraversal = true;
+        }
+        Assert(blockedTraversal, "WritePlanToDirectory must block relative '..' path traversal");
+
+        // 4. SafeTensorsConverter rejects duplicate output key collision and negative shapes.
+        string dupSt = Path.Combine(root, "dup_collision.safetensors");
+        string dupHeader = """{"base_model.model.unet.mid.lora_A.weight":{"dtype":"F16","shape":[4,4],"data_offsets":[0,32]},"unet.mid.lora_down.weight":{"dtype":"F16","shape":[4,4],"data_offsets":[32,64]}}""";
+        WriteMockSafeTensors(dupSt, dupHeader, 64);
+        bool blockedDup = false;
+        try
+        {
+            SafeTensorsConverter.ConvertToHaven(new SafeTensorsConversionOptions
+            {
+                InputPath = dupSt,
+                OutputPath = Path.Combine(root, "dup_out.safetensors"),
+                WriteHavenSidecar = false
+            });
+        }
+        catch (InvalidDataException)
+        {
+            blockedDup = true;
+        }
+        Assert(blockedDup, "SafeTensorsConverter must reject duplicate rewritten output tensor keys");
+
+        string negSt = Path.Combine(root, "neg_shape.safetensors");
+        string negHeader = """{"unet.mid.lora_down.weight":{"dtype":"F16","shape":[-4,4],"data_offsets":[0,32]}}""";
+        WriteMockSafeTensors(negSt, negHeader, 32);
+        bool blockedNeg = false;
+        try
+        {
+            SafeTensorsConverter.ConvertToHaven(new SafeTensorsConversionOptions
+            {
+                InputPath = negSt,
+                OutputPath = Path.Combine(root, "neg_out.safetensors"),
+                WriteHavenSidecar = false
+            });
+        }
+        catch (InvalidDataException)
+        {
+            blockedNeg = true;
+        }
+        Assert(blockedNeg, "SafeTensorsConverter must reject negative tensor dimensions");
+
+        // 5. HTTP scheme validation blocks non-HTTP schemes (e.g. file://).
+        bool blockedScheme = false;
+        try
+        {
+            HavenBridgeClient.ValidateHttpBaseUrl("file:///C:/Windows/win.ini");
+        }
+        catch (ArgumentException)
+        {
+            blockedScheme = true;
+        }
+        Assert(blockedScheme, "ValidateHttpBaseUrl must reject non-http(s) URI schemes");
+        Assert(HavenBridgeClient.ValidateHttpBaseUrl("http://127.0.0.1:1234/") == "http://127.0.0.1:1234",
+            "ValidateHttpBaseUrl should normalize valid http URLs");
     }
 
     private static void WriteGradientBmp(string path, int w, int h, bool invert)

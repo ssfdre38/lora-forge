@@ -14,6 +14,15 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Verify License Shield, Security Policy & SPDX Headers
+        run: |
+          for doc in LICENSE NOTICE COMMERCIAL_LICENSE.md RESELL_COMMERCIAL_LICENSE.md CONTRIBUTING.md SECURITY.md Directory.Build.props; do
+            test -f "$doc" || { echo "Missing mandatory compliance file: $doc"; exit 1; }
+          done
+          while IFS= read -r csfile; do
+            head -n 3 "$csfile" | grep -q "Copyright (C) 2026 Daniel Elliott / Barrer Software" || { echo "Missing Copyright header in $csfile"; exit 1; }
+            head -n 3 "$csfile" | grep -q "SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial" || { echo "Missing SPDX header in $csfile"; exit 1; }
+          done < <(git ls-files '*.cs')
       - name: Build Core, Tests & Root Launcher (Release)
         run: dotnet build LoraForge.csproj -c Release
       - name: Run Unit Tests via Root Launcher

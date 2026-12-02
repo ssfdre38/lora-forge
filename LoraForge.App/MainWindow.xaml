@@ -293,6 +293,10 @@
                                 <Button Content="Load Project..." Style="{StaticResource SecondaryBtn}" Padding="8,6" Click="LoadProject_Click"/>
                             </StackPanel>
                         </Border>
+
+                        <TextBlock Margin="16,14,14,10" FontSize="10" Foreground="#64748B" TextWrapping="Wrap"
+                                   Text="v0.1.0 • © 2026 Daniel Elliott / Barrer Software&#x0a;AGPLv3 | Commercial | Resell"
+                                   ToolTip="Multi-licensed under GNU AGPLv3, Commercial License, and Resell License (https://github.com/ssfdre38/lora-forge). Your datasets &amp; trained LoRA weights remain 100% yours."/>
                     </StackPanel>
                 </Border>
 

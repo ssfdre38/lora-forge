@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
+
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
@@ -167,7 +170,7 @@ public static class AutoCaptioner
         CancellationToken ct = default,
         HttpMessageHandler? httpHandler = null)
     {
-        string baseUrl = (endpointUrl ?? "http://127.0.0.1:11434").Trim().TrimEnd('/');
+        string baseUrl = HavenBridgeClient.ValidateHttpBaseUrl(endpointUrl, "http://127.0.0.1:11434");
         bool openAi = IsOpenAiCompatibleEndpoint(baseUrl);
 
         string root;
@@ -529,7 +532,7 @@ public static class AutoCaptioner
         int ollamaNumCtx = 2048,
         string? systemPrompt = null)
     {
-        string baseUrl = endpointUrl.Trim().TrimEnd('/');
+        string baseUrl = HavenBridgeClient.ValidateHttpBaseUrl(endpointUrl, "http://127.0.0.1:11434");
         string b64 = Convert.ToBase64String(imageBytes);
         string sys = string.IsNullOrWhiteSpace(systemPrompt) ? DefaultSystemPrompt : systemPrompt.Trim();
 
@@ -687,16 +690,19 @@ public static class AutoCaptioner
     /// <summary>Emits a resumable cloud-side Python auto-captioner supporting WD14 Tagger and Florence-2.</summary>
     public static string EmitCloudAutoCaptionScript(string triggerWord, string defaultEngine = "wd14")
     {
-        string safeTrig = triggerWord.Trim().Replace("\"", "\\\"");
+        string safeTrig = TrainingConfigEmitter.EscapeBashDoubleQuoted(triggerWord.Trim());
+        string safeEngine = defaultEngine.Equals("florence2", StringComparison.OrdinalIgnoreCase) ? "florence2" : "wd14";
         return $$"""
             #!/usr/bin/env python3
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
             '''
             LoRA Forge — Cloud-Side Resumable Auto-Captioner (WD14 Tagger v3 / Florence-2)
             Runs on your remote CUDA GPU or TPU host right before training to replace placeholder
             captions with rich per-image tags and synchronize both .txt sidecars and metadata.jsonl.
 
             Usage:
-              python3 auto_caption.py --dir ./train --manifest ./metadata.jsonl --trigger "{{safeTrig}}" --engine {{defaultEngine}}
+              python3 auto_caption.py --dir ./train --manifest ./metadata.jsonl --trigger "{{safeTrig}}" --engine {{safeEngine}}
             '''
             import argparse
             import csv

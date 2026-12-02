@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
+
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
@@ -672,10 +675,12 @@ public static class VideoDatasetEngine
     /// <summary>Emits a cloud-side Python video keyframe auto-captioner (ffmpeg + WD14 ONNX) for remote GPU/TPU bundles.</summary>
     public static string EmitCloudVideoAutoCaptionScript(string triggerWord, int keyframesPerClip = 3)
     {
-        string safeTrig = triggerWord.Trim().Replace("\"", "\\\"");
+        string safeTrig = TrainingConfigEmitter.EscapeBashDoubleQuoted(triggerWord.Trim());
         int k = Math.Clamp(keyframesPerClip, 1, 5);
         return $$"""
             #!/usr/bin/env python3
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
             '''
             LoRA Forge — Cloud-Side Video Keyframe Auto-Captioner (ffmpeg + WD14 Tagger v3 ONNX)
             Extracts evenly spaced keyframes per video/GIF clip and merges consensus Danbooru tags

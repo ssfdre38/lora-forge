@@ -56,8 +56,20 @@ Please include a brief description of your deployment model (embedded desktop, i
 
 ---
 
-## Scope & Effective Date
+## User-Trained Weights, Datasets & Captions (Always 100% Yours)
 
-Effective with the AGPLv3 dual-license transition of `lora-forge`, all current and future source code, binaries, CUDA/TPU job emitters, SafeTensors converters, and releases in this repository are governed by this multi-licensing model (GNU AGPLv3, LoRA Forge Commercial License, or LoRA Forge Resell Commercial License). Nothing in this document retroactively revokes permissions already granted for exact snapshots published under prior commits before the license transition.
+**LoRA Forge does not claim any ownership or copyleft rights over your creative outputs.** Datasets you organize, captions (`.txt` / `metadata.jsonl`) you generate or clean, and trained LoRA model weights (`.safetensors`) produced by running LoRA Forge belong **100% to you** under whatever license you choose — even when using LoRA Forge under GNU AGPLv3.
+
+The multi-licensing requirements in this document apply strictly to the **LoRA Forge software itself** (`LoraForge.Core`, `LoraForge.App`, `LoraForge.Launcher`, source code, compiled binaries, emitted runner scripts/templates, and derivative services/wrappers).
+
+---
+
+## Scope, Anti-Circumvention & Effective Date
+
+Effective with the AGPLv3 dual-license transition of `lora-forge`, all current and future source code, binaries, CUDA/CPU/TPU job emitters, SafeTensors converters, and releases in this repository are governed by this multi-licensing model (GNU AGPLv3, LoRA Forge Commercial License, or LoRA Forge Resell Commercial License).
+
+- **Network & Subprocess Wrapper Boundary:** Wrapping or invoking `lora-forge` binaries, DLLs, or emitted scripts behind a proprietary web UI, REST/gRPC API, MCP server, or cloud agent backend to provide network services to users without making the complete Corresponding Source of the integrated service available under GNU AGPLv3 Section 13 requires a Commercial or Resell Commercial License.
+- **No Implied Trademark or Commercial Rights:** Except as expressly granted under GNU AGPLv3 (including Section 7 legal-notice preservation) or a countersigned written Commercial License, no rights are granted to Barrer Software trademarks (`LoRA Forge`, `Barrer Software`, `Haven Diffusion`) or proprietary redistribution.
+- **Prior Snapshots:** Nothing in this document retroactively revokes permissions already granted for exact snapshots published under prior commits before the license transition.
 
 *(Optional external runtime tools invoked by user workflows remain subject to their respective licenses as documented in [NOTICE](NOTICE).)*

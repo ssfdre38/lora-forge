@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
+
 using System.Globalization;
 using System.Text.Json;
 
@@ -11,6 +14,16 @@ public static class Program
         if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
         {
             PrintUsage();
+            return 0;
+        }
+        if (args[0] is "-v" or "--version" or "version")
+        {
+            PrintVersion();
+            return 0;
+        }
+        if (args[0] is "--license" or "license")
+        {
+            PrintLicense();
             return 0;
         }
 
@@ -738,6 +751,40 @@ public static class Program
               inspect     <adapter.safetensors> [--write-sidecar] [--trigger word]
               convert     <in.safetensors> <out.safetensors> [--arch sd15|sdxl|ponyxl|flux1] [--alpha 16] [--trigger word]
               haven-check [--url http://127.0.0.1:1234]
+              --version   Show version and copyright metadata
+              --license   Show AGPLv3 / Commercial / Resell license notices & source URL
+            """);
+    }
+
+    private static void PrintVersion()
+    {
+        var asm = typeof(Program).Assembly;
+        string ver = asm.GetName().Version?.ToString(3) ?? "0.1.0";
+        Console.WriteLine($"LoRA Forge v{ver}");
+        Console.WriteLine("Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.");
+        Console.WriteLine("License: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial (run --license for details)");
+        Console.WriteLine("Source : https://github.com/ssfdre38/lora-forge");
+    }
+
+    private static void PrintLicense()
+    {
+        PrintVersion();
+        Console.WriteLine("""
+
+            Multi-License Notice:
+              1. GNU Affero General Public License v3.0 (AGPLv3) — see LICENSE.
+                 Free for personal, academic, research, and AGPLv3-compliant open-source use
+                 (including full Section 13 network-interaction Corresponding Source disclosure).
+              2. LoRA Forge Commercial License — see COMMERCIAL_LICENSE.md.
+                 Required for closed-source embedding, proprietary SaaS, or hosted APIs without AGPLv3 disclosure.
+              3. LoRA Forge Resell, Marketplace & OEM Commercial License — see RESELL_COMMERCIAL_LICENSE.md.
+                 Required for commercial redistribution, paid/metered agent-skill marketplaces, or white-label OEM bundles.
+
+            User Outputs:
+              Your datasets, generated captions, and trained LoRA .safetensors weights remain 100% yours
+              with zero copyleft encumbrance.
+
+            Commercial Licensing Contact: ssfdre38@gmail.com
             """);
     }
 

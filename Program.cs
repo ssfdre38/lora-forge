@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
+
 namespace LoraForge.Launcher;
 
 /// <summary>
@@ -77,6 +80,7 @@ internal static class Program
     {
         Console.WriteLine("""
             LoRA Forge — Unified Root Launcher (.NET 10)
+            Copyright (C) 2026 Daniel Elliott / Barrer Software | AGPLv3 | Commercial | Resell
 
             Quick Usage (from repo root):
               dotnet run                           Launch WPF Workbench (Windows)
@@ -84,12 +88,16 @@ internal static class Program
               dotnet run -- test                   Run full unit test suite
               dotnet run -- scan        <dir>      Audit dataset headers, SHA-256 & dHash near-dupes
               dotnet run -- prep        <src> <dst> Stage curated Kohya/Diffusers dataset (--hardlink)
+              dotnet run -- wd14        <dir>      Local WD14 Tagger v3 ONNX auto-captioning
               dotnet run -- caption     <dir>      Batch VLM auto-captioning (Ollama / OpenAI API)
               dotnet run -- tags        <dir>      Tag coverage analytics & bulk caption hygiene
-              dotnet run -- emit        <out_dir>  Emit CUDA sd-scripts or multi-chip Cloud TPU jobs
+              dotnet run -- emit        <out_dir>  Emit CUDA, Cloud TPU, or Local CPU training jobs
+              dotnet run -- train-cpu   <work_dir> Run Local CPU/GPU LoRA trainer (--data <dir>)
               dotnet run -- inspect     <file>     Inspect .safetensors rank, arch, triggers & warnings
               dotnet run -- convert     <in> <out> Streaming binary PEFT -> Haven .safetensors converter
               dotnet run -- haven-check            Probe live Haven Diffusion /api/telemetry
+              dotnet run -- --version              Show version & copyright metadata
+              dotnet run -- --license              Show AGPLv3 / Commercial / Resell license notices
             """);
     }
 }

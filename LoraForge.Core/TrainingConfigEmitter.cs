@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
+
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -295,15 +298,111 @@ def compute_diffusion_loss(
         };
     }
 
-    /// <summary>Writes all emitted training scripts and configs into a target directory.</summary>
+    /// <summary>Strips ASCII control characters and escapes a value for safe interpolation inside double-quoted bash strings.</summary>
+    public static string EscapeBashDoubleQuoted(string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return string.Empty;
+        var sb = new StringBuilder(value.Length);
+        foreach (char c in value)
+        {
+            if (c < 0x20 || c == 0x7F) continue;
+            if (c is '\\' or '"' or '$' or '`') sb.Append('\\');
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>Sanitizes a value interpolated inside single quotes within a double-quoted ssh --command string.</summary>
+    public static string EscapeRemoteSingleQuoted(string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return string.Empty;
+        var sb = new StringBuilder(value.Length);
+        foreach (char c in value)
+        {
+            if (c < 0x20 || c == 0x7F || c == '\'') continue;
+            if (c is '\\' or '"' or '$' or '`') sb.Append('\\');
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>Strips ASCII control characters and escapes a value for safe interpolation inside double-quoted Python string literals.</summary>
+    public static string EscapePythonDoubleQuoted(string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return string.Empty;
+        var sb = new StringBuilder(value.Length);
+        foreach (char c in value)
+        {
+            if (c < 0x20 || c == 0x7F) continue;
+            if (c is '\\' or '"') sb.Append('\\');
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>Sanitizes a GCP identifier (project ID, zone, accelerator type) to strict safe token characters [a-zA-Z0-9._-].</summary>
+    public static string SanitizeGcpIdentifier(string? value, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return fallback;
+        var sb = new StringBuilder(value.Length);
+        foreach (char c in value.Trim())
+        {
+            if (char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') sb.Append(c);
+        }
+        return sb.Length > 0 ? sb.ToString() : fallback;
+    }
+
+    /// <summary>Sanitizes a GCS bucket URI (gs://bucket/prefix) to safe path characters without shell metacharacters.</summary>
+    public static string SanitizeGcsBucketUri(string? value, string fallback = "gs://my-lora-bucket")
+    {
+        if (string.IsNullOrWhiteSpace(value)) return fallback;
+        string trimmed = value.Trim();
+        if (!trimmed.StartsWith("gs://", StringComparison.OrdinalIgnoreCase)) trimmed = "gs://" + trimmed.TrimStart('/');
+        var sb = new StringBuilder(trimmed.Length);
+        sb.Append("gs://");
+        foreach (char c in trimmed[5..])
+        {
+            if (char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or '/') sb.Append(c);
+        }
+        string clean = sb.ToString().TrimEnd('/');
+        return clean.Length > 5 ? clean : fallback;
+    }
+
+    /// <summary>Whitelists mixed precision identifiers for emitted training scripts.</summary>
+    public static string SanitizeMixedPrecision(string? value) =>
+        (value ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "fp16" => "fp16",
+            "no" => "no",
+            _ => "bf16"
+        };
+
+    /// <summary>Writes all emitted training scripts and configs into a target directory with strict path-traversal containment.</summary>
     public static void WritePlanToDirectory(TrainingPlan plan, string outputDir)
     {
-        Directory.CreateDirectory(outputDir);
+        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputDir);
+        string fullOutDir = Path.GetFullPath(outputDir);
+        Directory.CreateDirectory(fullOutDir);
+        string outDirWithSep = fullOutDir.EndsWith(Path.DirectorySeparatorChar)
+            ? fullOutDir
+            : fullOutDir + Path.DirectorySeparatorChar;
         var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         foreach (var (name, content) in plan.EmittedFiles)
         {
+            if (string.IsNullOrWhiteSpace(name) || Path.IsPathRooted(name))
+            {
+                throw new InvalidOperationException($"Refusing to emit invalid or rooted filename: '{name}'.");
+            }
+            string dest = Path.GetFullPath(Path.Combine(fullOutDir, name));
+            if (!dest.StartsWith(outDirWithSep, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"Refusing to emit file outside output directory: '{name}'.");
+            }
+            string? destParent = Path.GetDirectoryName(dest);
+            if (!string.IsNullOrEmpty(destParent)) Directory.CreateDirectory(destParent);
             string normalized = content.Replace("\r\n", "\n");
-            File.WriteAllText(Path.Combine(outputDir, name), normalized, utf8NoBom);
+            File.WriteAllText(dest, normalized, utf8NoBom);
         }
     }
 
@@ -315,6 +414,9 @@ def compute_diffusion_loss(
         }
 
         string baseModel = string.IsNullOrWhiteSpace(p.BaseModelId) ? spec.DefaultModelId : p.BaseModelId;
+        string safeBaseBash = EscapeBashDoubleQuoted(baseModel);
+        string safeTrigBash = EscapeBashDoubleQuoted(p.TriggerWord);
+        string safePrec = SanitizeMixedPrecision(p.MixedPrecision);
         string safeTrigger = DatasetPrepEngine.SanitizeFolderToken(p.TriggerWord);
         string safeProject = DatasetPrepEngine.SanitizeFolderToken(p.ProjectName);
         int minBucket = Math.Max(256, p.Resolution / 2);
@@ -322,6 +424,8 @@ def compute_diffusion_loss(
         int warmup = Math.Min(p.WarmupSteps, Math.Max(10, totalSteps / 10));
 
         string toml = $"""
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
             # Generated by LoRA Forge ({spec.DisplayName} / CUDA sd-scripts)
             [general]
             enable_bucket = true
@@ -344,7 +448,7 @@ def compute_diffusion_loss(
             ? $$"""
             if [ "${AUTO_CAPTION:-0}" = "1" ]; then
               echo "[LoRA Forge] Running cloud auto-captioner before training..."
-              python3 ./auto_caption.py --dir "./train/{{p.Repeats}}_{{safeTrigger}}" --manifest ./metadata.jsonl --trigger "{{p.TriggerWord}}"
+              python3 ./auto_caption.py --dir "./train/{{p.Repeats}}_{{safeTrigger}}" --manifest ./metadata.jsonl --trigger "{{safeTrigBash}}"
             fi
 
             """
@@ -356,11 +460,13 @@ def compute_diffusion_loss(
             string lrStr = p.UnetLearningRate.ToString("G", CultureInfo.InvariantCulture);
             sh = $$"""
                 #!/usr/bin/env bash
+                # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+                # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
                 set -euo pipefail
 
                 # LoRA Forge CUDA Training Runner ({{spec.DisplayName}})
                 # Effective batch: {{p.BatchSize * p.GradientAccumulation}} | Total steps: {{totalSteps}}
-                MODEL_PATH="${FLUX_MODEL_PATH:-{{baseModel}}}"
+                MODEL_PATH="${FLUX_MODEL_PATH:-{{safeBaseBash}}}"
                 AE_PATH="${FLUX_AE_PATH:-./models/ae.safetensors}"
                 CLIP_L_PATH="${FLUX_CLIP_L_PATH:-./models/clip_l.safetensors}"
                 T5XXL_PATH="${FLUX_T5XXL_PATH:-./models/t5xxl_fp16.safetensors}"
@@ -386,7 +492,7 @@ def compute_diffusion_loss(
                   --lr_warmup_steps={{warmup}} \
                   --max_train_epochs={{p.Epochs}} \
                   --gradient_accumulation_steps={{p.GradientAccumulation}} \
-                  --mixed_precision="{{p.MixedPrecision}}" \
+                  --mixed_precision="{{safePrec}}" \
                   --save_precision="bf16" \
                   --timestep_sampling="shift" \
                   --discrete_flow_shift=3.1582 \
@@ -414,11 +520,13 @@ def compute_diffusion_loss(
 
             sh = $"""
                 #!/usr/bin/env bash
+                # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+                # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
                 set -euo pipefail
 
                 # LoRA Forge CUDA Training Runner ({spec.DisplayName})
                 # Effective batch: {p.BatchSize * p.GradientAccumulation} | Total steps: {totalSteps}
-                MODEL_ID="{baseModel}"
+                MODEL_ID="{safeBaseBash}"
                 OUT_DIR="./output/{safeProject}"
                 mkdir -p "$OUT_DIR"
 
@@ -440,7 +548,7 @@ def compute_diffusion_loss(
                   --lr_warmup_steps={warmup} \
                   --max_train_epochs={p.Epochs} \
                   --gradient_accumulation_steps={p.GradientAccumulation} \
-                  --mixed_precision="{p.MixedPrecision}" \
+                  --mixed_precision="{safePrec}" \
                   --save_precision="fp16" \
                   --cache_latents \
                   --save_every_n_epochs=2 \
@@ -488,7 +596,12 @@ def compute_diffusion_loss(
 
         string baseModel = string.IsNullOrWhiteSpace(p.BaseModelId) ? spec.DefaultModelId : p.BaseModelId;
         string safeProject = DatasetPrepEngine.SanitizeFolderToken(p.ProjectName);
-        string runtimeVersion = ResolveTpuRuntimeVersion(p.TpuAcceleratorType);
+        string safeGcpProj = SanitizeGcpIdentifier(p.GcpProjectId, "my-gcp-project");
+        string safeGcpZone = SanitizeGcpIdentifier(p.GcpZone, "us-central1-a");
+        string safeAccel = SanitizeGcpIdentifier(p.TpuAcceleratorType, "v5litepod-1");
+        string safeGcsBucket = SanitizeGcsBucketUri(p.GcsBucketUri);
+        string safeRemoteTrig = EscapeRemoteSingleQuoted(p.TriggerWord);
+        string runtimeVersion = ResolveTpuRuntimeVersion(safeAccel);
         string spotFlag = p.UseSpotTpu ? " \\\n  --spot" : string.Empty;
         int warmup = Math.Min(p.WarmupSteps, Math.Max(10, totalSteps / 10));
 
@@ -504,7 +617,7 @@ def compute_diffusion_loss(
         if (p.EmitHavenSidecar) extraUploadFiles += $" ./{safeProject}.json";
 
         string remoteAutoCap = p.EmitCloudAutoCaptioner
-            ? $"  if [ \"${{AUTO_CAPTION:-0}}\" = \"1\" ]; then pip install -q onnxruntime huggingface_hub && python3 auto_caption.py --dir ./train/images --manifest ./metadata.jsonl --trigger '{p.TriggerWord}'; fi &&\n"
+            ? $"  if [ \"${{AUTO_CAPTION:-0}}\" = \"1\" ]; then pip install -q onnxruntime huggingface_hub && python3 auto_caption.py --dir ./train/images --manifest ./metadata.jsonl --trigger '{safeRemoteTrig}'; fi &&\n"
             : string.Empty;
 
         string sidecarCopy = p.EmitHavenSidecar
@@ -513,15 +626,17 @@ def compute_diffusion_loss(
 
         string provisionSh = $"""
             #!/usr/bin/env bash
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
             set -euo pipefail
 
             # LoRA Forge Cloud TPU Provisioner & Sync Script ({spec.DisplayName})
-            PROJECT_ID="{p.GcpProjectId}"
-            ZONE="{p.GcpZone}"
+            PROJECT_ID="{safeGcpProj}"
+            ZONE="{safeGcpZone}"
             TPU_NAME="lora-forge-{safeProject.ToLowerInvariant().Replace('_', '-')}"
-            ACCEL_TYPE="{p.TpuAcceleratorType}"
+            ACCEL_TYPE="{safeAccel}"
             RUNTIME_VERSION="{runtimeVersion}"
-            GCS_PREFIX="{p.GcsBucketUri.TrimEnd('/')}/{safeProject}"
+            GCS_PREFIX="{safeGcsBucket}/{safeProject}"
 
             echo "[1/4] Syncing prepared dataset & scripts to $GCS_PREFIX..."
             gcloud storage cp -r ./train ./metadata.jsonl ./train_lora_tpu.py{extraUploadFiles} "$GCS_PREFIX/" --project="$PROJECT_ID"
@@ -570,8 +685,12 @@ def compute_diffusion_loss(
 
     private static string EmitSd15TpuScript(TrainingProfile p, ArchSpec spec, string baseModel, string safeProject, int warmup)
     {
+        string safeBasePy = EscapePythonDoubleQuoted(baseModel);
+        string safeTrigPy = EscapePythonDoubleQuoted(p.TriggerWord);
         return $$"""
             #!/usr/bin/env python3
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
             '''
             LoRA Forge — Multi-Chip Cloud TPU ({{p.TpuAcceleratorType}}) Fixed-Resolution Trainer ({{spec.DisplayName}})
             Uses diffusers + peft + torch_xla (xmp.spawn + MpDeviceLoader) in bf16 with fixed {{p.Resolution}}x{{p.Resolution}} inputs.
@@ -597,12 +716,12 @@ def compute_diffusion_loss(
             from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
             from transformers import AutoTokenizer, CLIPTextModel
 
-            MODEL_ID = os.environ.get("BASE_MODEL", "{{baseModel}}")
+            MODEL_ID = os.environ.get("BASE_MODEL", "{{safeBasePy}}")
             DATA_DIR = os.environ.get("DATA_DIR", "./train/images")
             META_JSONL = os.environ.get("META_JSONL", "./metadata.jsonl")
             OUT_DIR = Path(os.environ.get("OUT_DIR", "./output/{{safeProject}}"))
             PROJECT_NAME = "{{safeProject}}"
-            TRIGGER_WORD = "{{p.TriggerWord.Replace("\"", "\\\"")}}"
+            TRIGGER_WORD = "{{safeTrigPy}}"
             RESOLUTION = {{p.Resolution}}
             BATCH_SIZE = {{p.BatchSize}}
             GRAD_ACCUM = {{Math.Max(1, p.GradientAccumulation)}}
@@ -758,8 +877,12 @@ def compute_diffusion_loss(
     private static string EmitSdxlTpuScript(TrainingProfile p, ArchSpec spec, string baseModel, string safeProject, int warmup)
     {
         int hiddenIdx = spec.ClipSkip >= 2 ? -3 : -2;
+        string safeBasePy = EscapePythonDoubleQuoted(baseModel);
+        string safeTrigPy = EscapePythonDoubleQuoted(p.TriggerWord);
         return $$"""
             #!/usr/bin/env python3
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
             '''
             LoRA Forge — Multi-Chip Cloud TPU ({{p.TpuAcceleratorType}}) Fixed-Resolution SDXL / Pony XL Trainer ({{spec.DisplayName}})
             Handles dual CLIP text encoders (CLIP-L + OpenCLIP-G), SDXL added_cond_kwargs (text_embeds + time_ids),
@@ -785,12 +908,12 @@ def compute_diffusion_loss(
             from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
             from transformers import AutoTokenizer, CLIPTextModel, CLIPTextModelWithProjection
 
-            MODEL_ID = os.environ.get("BASE_MODEL", "{{baseModel}}")
+            MODEL_ID = os.environ.get("BASE_MODEL", "{{safeBasePy}}")
             DATA_DIR = os.environ.get("DATA_DIR", "./train/images")
             META_JSONL = os.environ.get("META_JSONL", "./metadata.jsonl")
             OUT_DIR = Path(os.environ.get("OUT_DIR", "./output/{{safeProject}}"))
             PROJECT_NAME = "{{safeProject}}"
-            TRIGGER_WORD = "{{p.TriggerWord.Replace("\"", "\\\"")}}"
+            TRIGGER_WORD = "{{safeTrigPy}}"
             RESOLUTION = {{p.Resolution}}
             BATCH_SIZE = {{p.BatchSize}}
             GRAD_ACCUM = {{Math.Max(1, p.GradientAccumulation)}}
@@ -961,8 +1084,12 @@ def compute_diffusion_loss(
 
     private static string EmitFluxTpuScript(TrainingProfile p, ArchSpec spec, string baseModel, string safeProject, int warmup)
     {
+        string safeBasePy = EscapePythonDoubleQuoted(baseModel);
+        string safeTrigPy = EscapePythonDoubleQuoted(p.TriggerWord);
         return $$"""
             #!/usr/bin/env python3
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
             '''
             LoRA Forge — Multi-Chip Cloud TPU ({{p.TpuAcceleratorType}}) Fixed-Resolution FLUX.1 Trainer ({{spec.DisplayName}})
             Trains a PEFT LoRA on FluxTransformer2DModel using rectified flow matching (CLIP-L + T5-XXL + Flux VAE)
@@ -988,12 +1115,12 @@ def compute_diffusion_loss(
             from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
             from transformers import CLIPTextModel, CLIPTokenizer, T5EncoderModel, T5TokenizerFast
 
-            MODEL_ID = os.environ.get("BASE_MODEL", "{{baseModel}}")
+            MODEL_ID = os.environ.get("BASE_MODEL", "{{safeBasePy}}")
             DATA_DIR = os.environ.get("DATA_DIR", "./train/images")
             META_JSONL = os.environ.get("META_JSONL", "./metadata.jsonl")
             OUT_DIR = Path(os.environ.get("OUT_DIR", "./output/{{safeProject}}"))
             PROJECT_NAME = "{{safeProject}}"
-            TRIGGER_WORD = "{{p.TriggerWord.Replace("\"", "\\\"")}}"
+            TRIGGER_WORD = "{{safeTrigPy}}"
             RESOLUTION = {{p.Resolution}}
             BATCH_SIZE = {{p.BatchSize}}
             GRAD_ACCUM = {{Math.Max(1, p.GradientAccumulation)}}
@@ -1181,6 +1308,8 @@ def compute_diffusion_loss(
     {
         string baseModel = string.IsNullOrWhiteSpace(p.BaseModelId) ? spec.DefaultModelId : p.BaseModelId;
         string safeProject = DatasetPrepEngine.SanitizeFolderToken(p.ProjectName);
+        string safeTrigBash = EscapeBashDoubleQuoted(p.TriggerWord);
+        string safePrec = SanitizeMixedPrecision(p.MixedPrecision);
         int fps = Math.Clamp(p.VideoFps, 8, 60);
         int frames = Math.Clamp(p.VideoFrameCount, 17, 161);
         int height = Math.Max(256, (p.Resolution / 16) * 16);
@@ -1190,6 +1319,8 @@ def compute_diffusion_loss(
         string lrStr = p.UnetLearningRate.ToString("G", CultureInfo.InvariantCulture);
 
         string toml = $"""
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
             # Generated by LoRA Forge ({spec.DisplayName} / CUDA musubi-tuner)
             [general]
             resolution = [{width}, {height}]
@@ -1210,7 +1341,7 @@ def compute_diffusion_loss(
             ? $$"""
             if [ "${AUTO_CAPTION:-0}" = "1" ]; then
               echo "[LoRA Forge] Running cloud video keyframe auto-captioner before caching..."
-              python3 ./auto_caption_video.py --dir ./videos --manifest ./metadata.jsonl --trigger "{{p.TriggerWord}}"
+              python3 ./auto_caption_video.py --dir ./videos --manifest ./metadata.jsonl --trigger "{{safeTrigBash}}"
             fi
 
             """
@@ -1221,6 +1352,8 @@ def compute_diffusion_loss(
         {
             sh = $$"""
                 #!/usr/bin/env bash
+                # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+                # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
                 set -euo pipefail
 
                 # LoRA Forge Video LoRA CUDA Runner ({{spec.DisplayName}} via musubi-tuner / diffusers)
@@ -1243,12 +1376,12 @@ def compute_diffusion_loss(
                   --batch_size 8
 
                 echo "[3/3] Training LTX-2 Video LoRA..."
-                accelerate launch --num_cpu_threads_per_process 4 --mixed_precision {{p.MixedPrecision}} \
+                accelerate launch --num_cpu_threads_per_process 4 --mixed_precision {{safePrec}} \
                   musubi-tuner/src/musubi_tuner/{{spec.SdScriptsEntrypoint}} \
                   --dit "$DIT_PATH" \
                   --dataset_config ./dataset_video.toml \
                   --sdpa \
-                  --mixed_precision {{p.MixedPrecision}} \
+                  --mixed_precision {{safePrec}} \
                   --fp8_base \
                   --optimizer_type adamw8bit \
                   --learning_rate {{lrStr}} \
@@ -1278,6 +1411,8 @@ def compute_diffusion_loss(
             double flowShift = p.Architecture == BaseModelArch.Wan22 ? 5.0 : 3.0;
             sh = $$"""
                 #!/usr/bin/env bash
+                # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+                # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
                 set -euo pipefail
 
                 # LoRA Forge Video LoRA CUDA Runner ({{spec.DisplayName}} via musubi-tuner)
@@ -1301,13 +1436,13 @@ def compute_diffusion_loss(
                   --batch_size 8
 
                 echo "[3/3] Training Wan Video LoRA..."
-                accelerate launch --num_cpu_threads_per_process 4 --mixed_precision {{p.MixedPrecision}} \
+                accelerate launch --num_cpu_threads_per_process 4 --mixed_precision {{safePrec}} \
                   musubi-tuner/src/musubi_tuner/{{spec.SdScriptsEntrypoint}} \
                   --task "$WAN_TASK" \
                   --dit "$DIT_PATH" \
                   --dataset_config ./dataset_video.toml \
                   --sdpa \
-                  --mixed_precision {{p.MixedPrecision}} \
+                  --mixed_precision {{safePrec}} \
                   --fp8_base \
                   --optimizer_type adamw8bit \
                   --learning_rate {{lrStr}} \
@@ -1360,7 +1495,12 @@ def compute_diffusion_loss(
     {
         string baseModel = string.IsNullOrWhiteSpace(p.BaseModelId) ? spec.DefaultModelId : p.BaseModelId;
         string safeProject = DatasetPrepEngine.SanitizeFolderToken(p.ProjectName);
-        string runtimeVersion = ResolveTpuRuntimeVersion(p.TpuAcceleratorType);
+        string safeGcpProj = SanitizeGcpIdentifier(p.GcpProjectId, "my-gcp-project");
+        string safeGcpZone = SanitizeGcpIdentifier(p.GcpZone, "us-central1-a");
+        string safeAccel = SanitizeGcpIdentifier(p.TpuAcceleratorType, "v5litepod-1");
+        string safeGcsBucket = SanitizeGcsBucketUri(p.GcsBucketUri);
+        string safeRemoteTrig = EscapeRemoteSingleQuoted(p.TriggerWord);
+        string runtimeVersion = ResolveTpuRuntimeVersion(safeAccel);
         string spotFlag = p.UseSpotTpu ? " \\\n  --spot" : string.Empty;
         int warmup = Math.Min(p.WarmupSteps, Math.Max(10, totalSteps / 10));
         int fps = Math.Clamp(p.VideoFps, 8, 60);
@@ -1376,7 +1516,7 @@ def compute_diffusion_loss(
         if (p.EmitHavenSidecar) extraUploadFiles += $" ./{safeProject}.json";
 
         string remoteAutoCap = p.EmitCloudAutoCaptioner
-            ? $"  if [ \"${{AUTO_CAPTION:-0}}\" = \"1\" ]; then pip install -q onnxruntime huggingface_hub && python3 auto_caption_video.py --dir ./videos --manifest ./metadata.jsonl --trigger '{p.TriggerWord}'; fi &&\n"
+            ? $"  if [ \"${{AUTO_CAPTION:-0}}\" = \"1\" ]; then pip install -q onnxruntime huggingface_hub && python3 auto_caption_video.py --dir ./videos --manifest ./metadata.jsonl --trigger '{safeRemoteTrig}'; fi &&\n"
             : string.Empty;
 
         string sidecarCopy = p.EmitHavenSidecar
@@ -1385,15 +1525,17 @@ def compute_diffusion_loss(
 
         string provisionSh = $"""
             #!/usr/bin/env bash
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
             set -euo pipefail
 
             # LoRA Forge Video LoRA Cloud TPU Provisioner ({spec.DisplayName})
-            PROJECT_ID="{p.GcpProjectId}"
-            ZONE="{p.GcpZone}"
+            PROJECT_ID="{safeGcpProj}"
+            ZONE="{safeGcpZone}"
             TPU_NAME="lora-forge-{safeProject.ToLowerInvariant().Replace('_', '-')}"
-            ACCEL_TYPE="{p.TpuAcceleratorType}"
+            ACCEL_TYPE="{safeAccel}"
             RUNTIME_VERSION="{runtimeVersion}"
-            GCS_PREFIX="{p.GcsBucketUri.TrimEnd('/')}/{safeProject}"
+            GCS_PREFIX="{safeGcsBucket}/{safeProject}"
 
             echo "[1/4] Syncing video dataset & TPU training scripts to $GCS_PREFIX..."
             gcloud storage cp -r ./videos ./metadata.jsonl ./train_video_lora_tpu.py{extraUploadFiles} "$GCS_PREFIX/" --project="$PROJECT_ID"
@@ -1470,8 +1612,12 @@ def compute_diffusion_loss(
                 target_modules = ["to_q", "to_k", "to_v", "to_out.0", "add_k_proj", "add_v_proj"]
             """;
 
+        string safeBasePy = EscapePythonDoubleQuoted(baseModel);
+        string safeTrigPy = EscapePythonDoubleQuoted(p.TriggerWord);
         return $$"""
             #!/usr/bin/env python3
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
             '''
             LoRA Forge — Multi-Chip Cloud TPU ({{p.TpuAcceleratorType}}) Fixed-Shape Video LoRA Trainer ({{spec.DisplayName}})
             Uses diffusers + peft + torch_xla (xmp.spawn + MpDeviceLoader) in bf16 with fixed {{width}}x{{height}}x{{frames}} clips.
@@ -1496,9 +1642,9 @@ def compute_diffusion_loss(
             from torch.utils.data.distributed import DistributedSampler
             {{modelImports}}
 
-            MODEL_ID = os.environ.get("BASE_MODEL_ID", "{{baseModel}}")
+            MODEL_ID = os.environ.get("BASE_MODEL_ID", "{{safeBasePy}}")
             PROJECT_NAME = "{{safeProject}}"
-            TRIGGER_WORD = "{{p.TriggerWord}}"
+            TRIGGER_WORD = "{{safeTrigPy}}"
             DATA_ROOT = Path("./")
             META_JSONL = Path("./metadata.jsonl")
             OUT_DIR = Path(f"./output/{PROJECT_NAME}")
@@ -1678,6 +1824,8 @@ def compute_diffusion_loss(
         int defaultSaveEvery = isVideo ? 50 : 250;
         string extraVideoPkgs = isVideo ? " imageio[ffmpeg] av" : "";
         string runPs1 = $$"""
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
             # LoRA Forge — Unified Local Training Runner ({{spec.DisplayName}})
             # Runs on bare CPU (zero GPU required) AND auto-accelerates on CUDA / XPU / MPS if present.
             # Uses isolated private venv under %LOCALAPPDATA%\LoraForge\train-cpu-venv.
@@ -1717,6 +1865,8 @@ def compute_diffusion_loss(
 
         string runSh = $$"""
             #!/usr/bin/env bash
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
             set -euo pipefail
 
             # LoRA Forge — Local CPU Baseline Training Runner ({{spec.DisplayName}})
@@ -1777,11 +1927,13 @@ def compute_diffusion_loss(
             _ => "sd15"
         };
         string rootPrefix = p.Architecture == BaseModelArch.Flux1 ? "transformer" : "unet";
-        string safeBase = baseModel.Replace("\\", "\\\\").Replace("\"", "\\\"");
-        string safeTrig = p.TriggerWord.Replace("\"", "\\\"");
+        string safeBase = EscapePythonDoubleQuoted(baseModel);
+        string safeTrig = EscapePythonDoubleQuoted(p.TriggerWord);
 
         return $$"""
             #!/usr/bin/env python3
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
             '''
             LoRA Forge — Local CPU Baseline LoRA Trainer ({{spec.DisplayName}})
             Zero GPU / TPU / NPU required. Uses two-phase latent + text-embedding disk pre-caching so
@@ -2081,6 +2233,13 @@ def compute_diffusion_loss(
                         pass
                     return False
 
+                def is_within(child: Path, parent: Path) -> bool:
+                    try:
+                        child.resolve().relative_to(parent.resolve())
+                        return True
+                    except ValueError:
+                        return False
+
                 items: list[tuple[Path, str]] = []
                 meta_candidates = [data_dir / "metadata.jsonl", data_dir.parent / "metadata.jsonl"]
                 for mf in meta_candidates:
@@ -2090,10 +2249,14 @@ def compute_diffusion_loss(
                             if not line.strip():
                                 continue
                             row = json.loads(line)
-                            fn = row.get("file_name", "")
+                            fn = str(row.get("file_name", "")).strip()
+                            if not fn or Path(fn).is_absolute():
+                                continue
                             cand = base / fn
                             if not cand.exists():
                                 cand = data_dir / fn
+                            if not (is_within(cand, base) or is_within(cand, data_dir)):
+                                continue
                             if cand.exists() and cand.suffix.lower() in IMAGE_EXTS:
                                 if is_dup(cand):
                                     skipped_dupes += 1
@@ -2931,8 +3094,8 @@ def compute_diffusion_loss(
         int width = p.Architecture == BaseModelArch.Wan21 ? 832 : (int)(Math.Round(height * 16.0 / 9.0 / 16.0) * 16);
         if (width < height) width = height;
 
-        string safeBase = baseModel.Replace("\\", "\\\\").Replace("\"", "\\\"");
-        string safeTrig = p.TriggerWord.Replace("\"", "\\\"");
+        string safeBase = EscapePythonDoubleQuoted(baseModel);
+        string safeTrig = EscapePythonDoubleQuoted(p.TriggerWord);
         string modelImports = isLtx
             ? "from diffusers import AutoencoderKLLTXVideo, LTXVideoTransformer3DModel\nfrom transformers import AutoModel, AutoTokenizer"
             : "from diffusers import AutoencoderKLWan, WanTransformer3DModel\nfrom transformers import AutoTokenizer, UMT5EncoderModel";
@@ -2945,6 +3108,8 @@ def compute_diffusion_loss(
 
         return $$"""
             #!/usr/bin/env python3
+            # Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+            # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
             '''
             LoRA Forge — Local CPU Baseline Video LoRA Trainer ({{spec.DisplayName}})
             Zero GPU / TPU / NPU required. Pre-caches video VAE latents + text embeddings to disk before

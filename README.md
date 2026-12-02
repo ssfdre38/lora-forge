@@ -58,5 +58,6 @@ dotnet run -- haven-check --url http://127.0.0.1:1234
 - **Open Source — GNU Affero General Public License v3.0 (AGPLv3):** Free to use, modify, and distribute for personal, academic, research, and AGPLv3-compliant open-source projects (including full Section 13 network-interaction source disclosure). See [LICENSE](LICENSE).
 - **Commercial License:** Required for closed-source embedding (`LoraForge.Core` / `LoraForge.App`), proprietary SaaS/hosted endpoints, or enterprise deployment without AGPLv3 source disclosure. See [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md).
 - **Resell, Marketplace & OEM Commercial License:** Required for commercial redistribution, paid/metered AI agent skill marketplace listings, white-label SaaS portals, or commercial OEM bundles. See [RESELL_COMMERCIAL_LICENSE.md](RESELL_COMMERCIAL_LICENSE.md).
+- **Your Outputs Are 100% Yours:** Trained LoRA weights (`.safetensors`), cleaned captions, and datasets produced by running LoRA Forge belong exclusively to you with zero copyleft encumbrance.
 
-Runtime tool notices are listed in [NOTICE](NOTICE). Contribution and CLA terms are in [CONTRIBUTING.md](CONTRIBUTING.md).
+Runtime tool notices are listed in [NOTICE](NOTICE), contribution/CLA terms in [CONTRIBUTING.md](CONTRIBUTING.md), and security/hardening guarantees in [SECURITY.md](SECURITY.md).

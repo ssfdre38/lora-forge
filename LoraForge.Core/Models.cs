@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
+
 namespace LoraForge.Core;
 
 /// <summary>High-level classification of a scanned file in a candidate dataset folder.</summary>

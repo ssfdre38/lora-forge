@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
+
 using System.Buffers.Binary;
 using System.Globalization;
 using System.Text;
@@ -91,10 +94,14 @@ public static class SafeTensorsConverter
                 if (prop.Value.ValueKind != JsonValueKind.Object) continue;
                 string dtype = prop.Value.GetProperty("dtype").GetString() ?? "F16";
                 int[] shape = prop.Value.GetProperty("shape").EnumerateArray().Select(e => e.GetInt32()).ToArray();
+                if (shape.Any(d => d < 0))
+                {
+                    throw new InvalidDataException($"Negative tensor dimension in shape for '{prop.Name}'.");
+                }
                 var offs = prop.Value.GetProperty("data_offsets");
                 long start = offs[0].GetInt64();
                 long end = offs[1].GetInt64();
-                if (start < 0 || end < start || srcDataBase + end > srcStream.Length)
+                if (start < 0 || end < start || checked(srcDataBase + end) > srcStream.Length)
                 {
                     throw new InvalidDataException($"Invalid tensor data_offsets [{start}, {end}] for '{prop.Name}'.");
                 }
@@ -107,6 +114,7 @@ public static class SafeTensorsConverter
             : (inspection.NetworkAlpha ?? inspection.InferredRank ?? 16.0);
 
         var outputTensors = new List<TensorEntry>(rawTensors.Count);
+        var seenOutputNames = new HashSet<string>(StringComparer.Ordinal);
         var loraModuleStems = new HashSet<string>(StringComparer.Ordinal);
         var stemsWithExistingAlpha = new HashSet<string>(StringComparer.Ordinal);
         int renamedCount = 0;
@@ -115,6 +123,10 @@ public static class SafeTensorsConverter
         foreach (var t in rawTensors)
         {
             string rewritten = RewriteTensorName(t.Name, rootPrefix, out string? moduleStem, out bool isAlphaOrScale);
+            if (!seenOutputNames.Add(rewritten))
+            {
+                throw new InvalidDataException($"Duplicate SafeTensors output key collision detected: '{rewritten}' (from '{t.Name}').");
+            }
             if (!string.Equals(rewritten, t.Name, StringComparison.Ordinal))
             {
                 renamedCount++;
@@ -126,7 +138,8 @@ public static class SafeTensorsConverter
                 else loraModuleStems.Add(moduleStem);
             }
 
-            long byteLen = t.End - t.Start;
+            long byteLen = checked(t.End - t.Start);
+            long nextCursor = checked(cursor + byteLen);
             outputTensors.Add(new TensorEntry(
                 t.Name,
                 rewritten,
@@ -135,12 +148,12 @@ public static class SafeTensorsConverter
                 t.Start,
                 t.End,
                 cursor,
-                cursor + byteLen));
-            cursor += byteLen;
+                nextCursor));
+            cursor = nextCursor;
         }
 
         var missingAlphaStems = loraModuleStems
-            .Where(s => !stemsWithExistingAlpha.Contains(s))
+            .Where(s => !stemsWithExistingAlpha.Contains(s) && !seenOutputNames.Contains(s + ".alpha"))
             .OrderBy(s => s, StringComparer.Ordinal)
             .ToList();
 
