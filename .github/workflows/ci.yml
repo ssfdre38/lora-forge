@@ -14,11 +14,12 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - name: Verify License Shield, Security Policy & SPDX Headers
+      - name: Verify License Shield, Security Policy, Installer Scripts & SPDX Headers
         run: |
-          for doc in LICENSE NOTICE COMMERCIAL_LICENSE.md RESELL_COMMERCIAL_LICENSE.md CONTRIBUTING.md SECURITY.md Directory.Build.props; do
-            test -f "$doc" || { echo "Missing mandatory compliance file: $doc"; exit 1; }
+          for doc in LICENSE NOTICE COMMERCIAL_LICENSE.md RESELL_COMMERCIAL_LICENSE.md CONTRIBUTING.md SECURITY.md Directory.Build.props installer/LoraForge.iss installer/lora-forge.service scripts/install.sh scripts/install.ps1; do
+            test -f "$doc" || { echo "Missing mandatory compliance/installer file: $doc"; exit 1; }
           done
+          bash -n scripts/install.sh
           while IFS= read -r csfile; do
             head -n 3 "$csfile" | grep -q "Copyright (C) 2026 Daniel Elliott / Barrer Software" || { echo "Missing Copyright header in $csfile"; exit 1; }
             head -n 3 "$csfile" | grep -q "SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial" || { echo "Missing SPDX header in $csfile"; exit 1; }

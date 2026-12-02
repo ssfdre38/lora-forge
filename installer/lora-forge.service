@@ -1,0 +1,26 @@
+# Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
+#
+# LoRA Forge Headless Web UI + REST/SSE Daemon (systemd user unit)
+# Install to ~/.config/systemd/user/lora-forge.service and run:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now lora-forge.service
+
+[Unit]
+Description=LoRA Forge Headless Web Studio & REST/SSE API Server
+Documentation=https://github.com/ssfdre38/lora-forge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment="LORAFORGE_HOST=127.0.0.1"
+Environment="LORAFORGE_PORT=7865"
+EnvironmentFile=-%h/.config/lora-forge/env
+ExecStart=%h/.local/bin/lora-forge serve --host ${LORAFORGE_HOST} --port ${LORAFORGE_PORT}
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

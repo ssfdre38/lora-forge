@@ -4,10 +4,13 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Threading.Channels;
 
 namespace LoraForge.Core;
@@ -36,6 +39,7 @@ public sealed record ApiJobSnapshot
     public string? Summary { get; init; }
     public string? Error { get; init; }
     public object? Result { get; init; }
+    public string? LatestSampleUrl { get; init; }
     public int LogCount { get; init; }
     public IReadOnlyList<string> RecentLogs { get; init; } = Array.Empty<string>();
 }
@@ -48,6 +52,10 @@ public sealed record ApiJobSnapshot
 public sealed class LoraForgeApiServer : IDisposable
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly Regex SamplePreviewRx = new(
+        @"Sample preview\b[^\r\n]*->\s*([^\r\n]+\.png)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Lazy<byte[]> EmbeddedWebUiBytes = new(LoadEmbeddedWebUi);
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         WriteIndented = true,
@@ -166,8 +174,15 @@ public sealed class LoraForgeApiServer : IDisposable
             string path = (ctx.Request.Url?.AbsolutePath ?? "/").TrimEnd('/');
             if (path.Length == 0) path = "/";
 
+            // Public embedded dark Web UI (shell only — API calls still enforce Bearer auth when configured)
+            if (method == "GET" && path is "/" or "/index.html")
+            {
+                await WriteWebUiHtmlAsync(res, ct).ConfigureAwait(false);
+                return;
+            }
+
             // Public AGPLv3 Section 13 + health discovery endpoints
-            if (method == "GET" && path is "/" or "/api/health")
+            if (method == "GET" && path == "/api/health")
             {
                 await WriteJsonAsync(res, 200, BuildHealthPayload(), ct).ConfigureAwait(false);
                 return;
@@ -199,7 +214,7 @@ public sealed class LoraForgeApiServer : IDisposable
             if (path.StartsWith("/api/jobs/", StringComparison.Ordinal))
             {
                 string tail = path["/api/jobs/".Length..];
-                if (method == "POST" && tail is "prep" or "wd14" or "caption" or "train-cpu")
+                if (method == "POST" && tail is "prep" or "wd14" or "caption" or "train-cpu" or "video-caption" or "video-prep")
                 {
                     using var doc = await ReadJsonBodyAsync(ctx.Request, ct).ConfigureAwait(false);
                     var job = tail switch
@@ -208,6 +223,8 @@ public sealed class LoraForgeApiServer : IDisposable
                         "wd14" => StartWd14Job(doc.RootElement),
                         "caption" => StartCaptionJob(doc.RootElement),
                         "train-cpu" => StartTrainCpuJob(doc.RootElement),
+                        "video-caption" => StartVideoCaptionJob(doc.RootElement),
+                        "video-prep" => StartVideoPrepJob(doc.RootElement),
                         _ => throw new InvalidOperationException("Unknown job type.")
                     };
                     await WriteJsonAsync(res, 202, new
@@ -217,6 +234,7 @@ public sealed class LoraForgeApiServer : IDisposable
                         status = job.Status,
                         status_url = $"/api/jobs/{job.Id}",
                         events_url = $"/api/jobs/{job.Id}/events",
+                        sample_url = $"/api/jobs/{job.Id}/sample",
                         stop_url = $"/api/jobs/{job.Id}/stop"
                     }, ct).ConfigureAwait(false);
                     return;
@@ -242,6 +260,28 @@ public sealed class LoraForgeApiServer : IDisposable
                         return;
                     }
                     await StreamJobEventsAsync(res, job, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (segs.Length == 2 && segs[1] == "sample" && method == "GET")
+                {
+                    if (!_jobs.TryGetValue(segs[0], out var job))
+                    {
+                        await WriteErrorAsync(res, 404, $"Job not found: {segs[0]}", ct).ConfigureAwait(false);
+                        return;
+                    }
+                    string? samplePath = job.GetVerifiedSamplePath();
+                    if (string.IsNullOrEmpty(samplePath) || !File.Exists(samplePath))
+                    {
+                        await WriteErrorAsync(res, 404, "No checkpoint sample image generated for this job yet.", ct).ConfigureAwait(false);
+                        return;
+                    }
+                    byte[] pngBytes = await File.ReadAllBytesAsync(samplePath, ct).ConfigureAwait(false);
+                    res.StatusCode = 200;
+                    res.ContentType = "image/png";
+                    res.ContentLength64 = pngBytes.Length;
+                    await res.OutputStream.WriteAsync(pngBytes, ct).ConfigureAwait(false);
+                    res.OutputStream.Close();
                     return;
                 }
 
@@ -325,6 +365,24 @@ public sealed class LoraForgeApiServer : IDisposable
                         await WriteJsonAsync(res, 200, snap, ct).ConfigureAwait(false);
                         return;
                     }
+                    case "/api/haven/render":
+                    {
+                        using var doc = await ReadJsonBodyAsync(ctx.Request, ct).ConfigureAwait(false);
+                        string url = GetStr(doc.RootElement, "url", "http://127.0.0.1:1234");
+                        string prompt = GetStr(doc.RootElement, "prompt", "cinematic portrait, high detail");
+                        string lora = RequireStr(doc.RootElement, "lora");
+                        double weight = GetDouble(doc.RootElement, "weight", 0.8);
+                        int width = Math.Clamp(GetInt(doc.RootElement, "width", 512), 256, 2048);
+                        int height = Math.Clamp(GetInt(doc.RootElement, "height", 512), 256, 2048);
+                        byte[] png = await HavenBridgeClient.SmokeTestRenderAsync(url, prompt, lora, weight, width, height, ct).ConfigureAwait(false);
+                        await WriteJsonAsync(res, 200, new
+                        {
+                            content_type = "image/png",
+                            bytes = png.Length,
+                            image_base64 = Convert.ToBase64String(png)
+                        }, ct).ConfigureAwait(false);
+                        return;
+                    }
                 }
             }
 
@@ -362,22 +420,52 @@ public sealed class LoraForgeApiServer : IDisposable
 
     private object BuildHealthPayload()
     {
-        string ver = typeof(LoraForgeApiServer).Assembly.GetName().Version?.ToString(3) ?? "0.2.0";
+        string ver = typeof(LoraForgeApiServer).Assembly.GetName().Version?.ToString(3) ?? "0.3.0";
         int active = _jobs.Values.Count(j => j.Status is "queued" or "running" or "stopping");
         return new
         {
             status = "ok",
             service = "LoRA Forge API",
             version = ver,
+            web_ui = true,
+            os = RuntimeInformation.OSDescription,
             uptime_seconds = Math.Round((DateTimeOffset.UtcNow - _startedAtUtc).TotalSeconds, 1),
             cpu_logical_cores = Environment.ProcessorCount,
             auth_enabled = _apiKeyBytes is not null,
+            auth_required = _apiKeyBytes is not null,
             active_jobs = active,
             total_jobs = _jobs.Count,
             copyright = "Copyright (C) 2026 Daniel Elliott / Barrer Software",
             license = "AGPL-3.0-only OR LicenseRef-LoraForge-Commercial",
             source_url = "https://github.com/ssfdre38/lora-forge"
         };
+    }
+
+    private static byte[] LoadEmbeddedWebUi()
+    {
+        Assembly asm = typeof(LoraForgeApiServer).Assembly;
+        using Stream? stream = asm.GetManifestResourceStream("LoraForge.Core.WebUi.index.html");
+        if (stream is null)
+        {
+            return Encoding.UTF8.GetBytes("<!doctype html><html><body><h1>LoRA Forge API</h1><p>Embedded Web UI resource not found. Use /api/health.</p></body></html>");
+        }
+        using var ms = new MemoryStream();
+        stream.CopyTo(ms);
+        return ms.ToArray();
+    }
+
+    private static async Task WriteWebUiHtmlAsync(HttpListenerResponse res, CancellationToken ct)
+    {
+        byte[] bytes = EmbeddedWebUiBytes.Value;
+        res.StatusCode = 200;
+        res.ContentType = "text/html; charset=utf-8";
+        res.Headers["X-Frame-Options"] = "DENY";
+        res.Headers["Referrer-Policy"] = "no-referrer";
+        res.Headers["Content-Security-Policy"] =
+            "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'";
+        res.ContentLength64 = bytes.Length;
+        await res.OutputStream.WriteAsync(bytes, ct).ConfigureAwait(false);
+        res.OutputStream.Close();
     }
 
     private static object BuildLicensePayload() => new
@@ -717,13 +805,77 @@ public sealed class LoraForgeApiServer : IDisposable
                 ? $"Stopped gracefully ({res.LatestCheckpointSafeTensors ?? "cache preserved"})"
                 : (res.ExitCode == 0 ? $"Completed ({res.LatestCheckpointSafeTensors ?? res.ExpectedOutputSafeTensors})" : $"Exited with code {res.ExitCode}");
             return (summary, (object)res);
+        }, workDirectory: Path.GetFullPath(workDir));
+    }
+
+    private JobRecord StartVideoCaptionJob(JsonElement root)
+    {
+        string dir = RequireStr(root, "directory");
+        var opts = new VideoCaptionOptions
+        {
+            DatasetDirectory = dir,
+            Engine = GetStr(root, "engine", "wd14").Equals("vlm", StringComparison.OrdinalIgnoreCase)
+                ? CaptionEngine.VisionLlm
+                : CaptionEngine.Wd14Onnx,
+            TriggerWord = GetStr(root, "trigger", "motion_style"),
+            KeyframesPerClip = Math.Clamp(GetInt(root, "keyframes", 3), 1, 5),
+            Wd14ModelId = Wd14Tagger.ResolveModelId(GetStr(root, "wd14_model", Wd14Tagger.DefaultModelId)),
+            Wd14Threshold = Math.Clamp(GetDouble(root, "threshold", 0.35), 0.05, 0.99),
+            EndpointUrl = GetStr(root, "endpoint", "http://127.0.0.1:11434"),
+            ModelName = GetStr(root, "model", "auto"),
+            ApiKey = GetStr(root, "api_key", ""),
+            OverwriteExisting = GetBool(root, "overwrite", false),
+            MaxClips = Math.Max(0, GetInt(root, "max_clips", 0))
+        };
+
+        return SpawnJob("video-caption", async (log, ct) =>
+        {
+            var prog = new Progress<(int Done, int Total, string File)>(p =>
+                log(p.Total > 0 ? $"[VIDEO-CAPTION] {p.Done}/{p.Total} {p.File}" : $"[VIDEO-CAPTION] {p.File}"));
+            var summary = await VideoDatasetEngine.CaptionVideosAsync(opts, prog, ct).ConfigureAwait(false);
+            log($"[VIDEO-CAPTION] Done ({summary.ResolvedModelName}): {summary.CaptionedCount:N0} captioned, {summary.SkippedExistingCount:N0} existing, {summary.SkippedDuplicateCount:N0} dupes skipped, {summary.FailedCount:N0} failed.");
+            return ($"Captioned {summary.CaptionedCount:N0} video clips", (object)summary);
         });
     }
 
-    private JobRecord SpawnJob(string kind, Func<Action<string>, CancellationToken, Task<(string Summary, object Result)>> work)
+    private JobRecord StartVideoPrepJob(JsonElement root)
+    {
+        string src = RequireStr(root, "source_directory");
+        string dst = RequireStr(root, "output_directory");
+        var opts = new VideoPrepOptions
+        {
+            SourceDirectory = src,
+            OutputDirectory = dst,
+            TriggerWord = GetStr(root, "trigger", "motion_style"),
+            TargetWidth = Math.Clamp(GetInt(root, "width", 832), 128, 1920),
+            TargetHeight = Math.Clamp(GetInt(root, "height", 480), 128, 1920),
+            TargetFps = Math.Clamp(GetInt(root, "fps", 16), 8, 60),
+            TargetFrameCount = Math.Clamp(GetInt(root, "frames", 49), 9, 257),
+            TranscodeWithFfmpeg = GetBool(root, "transcode", true),
+            StripAudio = GetBool(root, "strip_audio", true),
+            DryRun = GetBool(root, "dry_run", false)
+        };
+
+        return SpawnJob("video-prep", async (log, ct) =>
+        {
+            log($"[VIDEO-PREP] Scanning clips in {src}...");
+            var report = await VideoDatasetEngine.ScanAsync(src, new VideoScanOptions(), null, ct).ConfigureAwait(false);
+            log($"[VIDEO-PREP] Audited {report.TotalClips:N0} clips ({report.CleanClipCount:N0} clean). Staging -> {dst}...");
+            var prog = new Progress<(int Done, int Total, string File)>(p =>
+                log($"[VIDEO-PREP] {p.Done}/{p.Total} {p.File}"));
+            var summary = await VideoDatasetEngine.PrepareAsync(report, opts, prog, ct).ConfigureAwait(false);
+            log($"[VIDEO-PREP] Complete: {summary.ExportedClips:N0} exported (transcoded {summary.TranscodedClips:N0}) | TOML: {summary.MusubiTomlPath}");
+            return ($"Staged {summary.ExportedClips:N0} video clips", (object)summary);
+        });
+    }
+
+    private JobRecord SpawnJob(
+        string kind,
+        Func<Action<string>, CancellationToken, Task<(string Summary, object Result)>> work,
+        string? workDirectory = null)
     {
         string id = $"{kind}-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid().ToString("N")[..6]}";
-        var job = new JobRecord(id, kind, _options.MaxRetainedLogsPerJob, _serverCts?.Token ?? CancellationToken.None);
+        var job = new JobRecord(id, kind, _options.MaxRetainedLogsPerJob, _serverCts?.Token ?? CancellationToken.None, workDirectory);
         _jobs[id] = job;
 
         _ = Task.Run(async () =>
@@ -971,6 +1123,8 @@ public sealed class LoraForgeApiServer : IDisposable
         private readonly HashSet<Channel<SseEvent>> _subscribers = new();
         private readonly int _maxLogs;
         private readonly CancellationTokenSource _cts;
+        private readonly string? _workDirectory;
+        private string? _latestSamplePath;
         private int _totalLogLines;
 
         public string Id { get; }
@@ -984,12 +1138,21 @@ public sealed class LoraForgeApiServer : IDisposable
         public object? Result { get; private set; }
         public CancellationToken Token => _cts.Token;
 
-        public JobRecord(string id, string kind, int maxLogs, CancellationToken serverCt)
+        public JobRecord(string id, string kind, int maxLogs, CancellationToken serverCt, string? workDirectory = null)
         {
             Id = id;
             Kind = kind;
             _maxLogs = Math.Max(50, maxLogs);
             _cts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+            _workDirectory = string.IsNullOrWhiteSpace(workDirectory) ? null : Path.GetFullPath(workDirectory);
+        }
+
+        public string? GetVerifiedSamplePath()
+        {
+            lock (_gate)
+            {
+                return _latestSamplePath;
+            }
         }
 
         public void MarkRunning()
@@ -1016,6 +1179,7 @@ public sealed class LoraForgeApiServer : IDisposable
         public void AppendLog(string line)
         {
             if (string.IsNullOrWhiteSpace(line)) return;
+            string? resolvedSample = TryResolveSafeSamplePath(line);
             lock (_gate)
             {
                 _totalLogLines++;
@@ -1026,6 +1190,42 @@ public sealed class LoraForgeApiServer : IDisposable
                 {
                     sub.Writer.TryWrite(ev);
                 }
+
+                if (resolvedSample is not null)
+                {
+                    _latestSamplePath = resolvedSample;
+                    var sampleEv = new SseEvent("sample", new
+                    {
+                        sample_url = $"/api/jobs/{Id}/sample",
+                        file = Path.GetFileName(resolvedSample)
+                    });
+                    foreach (var sub in _subscribers)
+                    {
+                        sub.Writer.TryWrite(sampleEv);
+                    }
+                }
+            }
+        }
+
+        private string? TryResolveSafeSamplePath(string line)
+        {
+            if (string.IsNullOrEmpty(_workDirectory)) return null;
+            var m = SamplePreviewRx.Match(line);
+            if (!m.Success) return null;
+            try
+            {
+                string raw = m.Groups[1].Value.Trim().Trim('"', '\'');
+                string full = Path.IsPathRooted(raw) ? Path.GetFullPath(raw) : Path.GetFullPath(Path.Combine(_workDirectory, raw));
+                string workPrefix = _workDirectory.EndsWith(Path.DirectorySeparatorChar)
+                    ? _workDirectory
+                    : _workDirectory + Path.DirectorySeparatorChar;
+                StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                if (!full.StartsWith(workPrefix, cmp) || !File.Exists(full)) return null;
+                return full;
+            }
+            catch
+            {
+                return null;
             }
         }
 
@@ -1099,6 +1299,7 @@ public sealed class LoraForgeApiServer : IDisposable
                 Summary = Summary,
                 Error = Error,
                 Result = Result,
+                LatestSampleUrl = _latestSamplePath is not null ? $"/api/jobs/{Id}/sample" : null,
                 LogCount = _totalLogLines,
                 RecentLogs = includeLogs ? _logs.ToArray() : Array.Empty<string>()
             };

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version label (e.g. v0.2.0)'
+        description: 'Release version label (e.g. v0.3.0)'
         required: false
-        default: 'v0.2.0'
+        default: 'v0.3.0'
 
 permissions:
   contents: write
@@ -49,12 +49,15 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v0.2.0" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v0.3.0" }
+          $verNum = $tag.TrimStart('v')
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-      - name: Publish Self-Contained Windows x64 Workbench + CLI
+          "ver=$verNum" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Publish Self-Contained Windows x64 Workbench, CLI & Inno Setup Installer
         shell: pwsh
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
+          $verNum = "${{ steps.ver.outputs.ver }}"
           $stage = Join-Path $env:RUNNER_TEMP "LoraForge-$tag-win-x64"
           $appOut = Join-Path $env:RUNNER_TEMP "pub-app"
           $cliOut = Join-Path $env:RUNNER_TEMP "pub-cli"
@@ -82,13 +85,32 @@ jobs:
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
           $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  LoraForge-$tag-win-x64.zip" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii -NoNewline
-          Write-Host "Packaged $zipPath ($hash)"
+          Write-Host "Packaged portable archive $zipPath ($hash)"
+
+          $iscc = @(
+            (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$verNum" "/DStageDir=$stage" "/DOutDir=$env:RUNNER_TEMP" "installer\LoraForge.iss"
+          $setupName = "LoraForge-Setup-v$verNum-win-x64.exe"
+          $setupPath = Join-Path $env:RUNNER_TEMP $setupName
+          if (-not (Test-Path $setupPath)) { throw "Expected installer not found: $setupPath" }
+          $setupHash = (Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$setupHash  $setupName" | Out-File -FilePath "$setupPath.sha256" -Encoding ascii -NoNewline
+          Write-Host "Packaged Windows installer $setupPath ($setupHash)"
       - uses: actions/upload-artifact@v4
         with:
           name: release-win-x64
           path: |
             ${{ runner.temp }}/LoraForge-*.zip
             ${{ runner.temp }}/LoraForge-*.zip.sha256
+            ${{ runner.temp }}/LoraForge-Setup-*.exe
+            ${{ runner.temp }}/LoraForge-Setup-*.exe.sha256
 
   package-linux:
     needs: verify
@@ -149,15 +171,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          cat dist/*.sha256 > dist/SHA256SUMS.txt
-          echo "" >> dist/SHA256SUMS.txt
+          for f in dist/*.sha256; do
+            cat "$f"
+            echo ""
+          done > dist/SHA256SUMS.txt
           ls -lh dist/
           cat dist/SHA256SUMS.txt
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/LoraForge-*.zip dist/LoraForge-*.tar.gz dist/SHA256SUMS.txt --clobber
+            gh release upload "$TAG" dist/LoraForge-Setup-*.exe dist/LoraForge-*.zip dist/LoraForge-*.tar.gz dist/SHA256SUMS.txt --clobber
           else
             gh release create "$TAG" \
-              dist/LoraForge-*.zip dist/LoraForge-*.tar.gz dist/SHA256SUMS.txt \
+              dist/LoraForge-Setup-*.exe dist/LoraForge-*.zip dist/LoraForge-*.tar.gz dist/SHA256SUMS.txt \
               --title "LoRA Forge ${TAG}" \
               --generate-notes
           fi

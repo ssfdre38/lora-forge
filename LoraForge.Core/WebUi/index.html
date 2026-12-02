@@ -1,0 +1,1364 @@
+<!DOCTYPE html>
+<!--
+  Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+  SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LoRA Forge — Headless Web Studio</title>
+<style>
+:root {
+  --bg: #0B0D14;
+  --sidebar: #10141D;
+  --panel: #141923;
+  --input: #0F131C;
+  --header: #1E2430;
+  --border: #262C3A;
+  --border-hi: #3E4B63;
+  --text: #F8FAFC;
+  --muted: #94A3B8;
+  --dim: #64748B;
+  --violet: #8B5CF6;
+  --violet-h: #7C3AED;
+  --cyan: #06B6D4;
+  --emerald: #10B981;
+  --amber: #F59E0B;
+  --danger: #EF4444;
+  --mono: Consolas, "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; overflow: hidden; }
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-track { background: #0C1018; }
+::-webkit-scrollbar-thumb { background: #2E374A; border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: #4B5874; }
+
+.app { display: grid; grid-template-rows: 46px 1fr 28px; height: 100vh; }
+.topbar {
+  background: #121620; border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between; padding: 0 16px; gap: 12px;
+}
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14px; }
+.brand-hex { color: var(--violet); font-size: 18px; line-height: 1; }
+.brand-sub { color: var(--dim); font-weight: 400; font-size: 12px; }
+.top-actions { display: flex; align-items: center; gap: 10px; }
+.pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+  font-size: 11px; font-weight: 600; border: 1px solid var(--border); background: var(--panel); color: var(--muted);
+}
+.pill.ok { border-color: #10B98166; background: #0D2920; color: #34D399; }
+.pill.warn { border-color: #F59E0B66; background: #2A1E0A; color: #FBBF24; }
+.pill.err { border-color: #EF444466; background: #2B1114; color: #F87171; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+.body { display: grid; grid-template-columns: 232px 1fr; min-height: 0; }
+.sidebar {
+  background: var(--sidebar); border-right: 1px solid var(--border);
+  display: flex; flex-direction: column; min-height: 0;
+}
+.sidebar-scroll { flex: 1; overflow-y: auto; padding: 12px 10px; }
+.sec-label { font-size: 10px; font-weight: 700; letter-spacing: .06em; color: var(--dim); margin: 6px 8px 6px; text-transform: uppercase; }
+.nav-btn {
+  width: 100%; text-align: left; background: transparent; border: none; border-left: 3px solid transparent;
+  color: var(--muted); padding: 10px 12px; border-radius: 7px; font-size: 13px; font-weight: 600;
+  cursor: pointer; margin-bottom: 3px; transition: background .12s, color .12s;
+}
+.nav-btn:hover { background: #1B2230; color: var(--text); }
+.nav-btn.active { background: #22293B; border-left-color: var(--violet); color: #FFF; }
+
+.side-card {
+  margin-top: 14px; padding: 11px; background: var(--panel);
+  border: 1px solid var(--border); border-radius: 8px;
+}
+.side-card h4 { margin: 0 0 7px; font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: var(--cyan); }
+.side-stat { font-size: 12px; margin: 3px 0; color: var(--muted); }
+.side-stat strong { color: var(--text); }
+.job-item {
+  padding: 6px 8px; border-radius: 6px; background: var(--input); border: 1px solid var(--border);
+  margin-top: 6px; cursor: pointer; font-size: 11px;
+}
+.job-item:hover { border-color: var(--violet); }
+.job-item .jid { font-family: var(--mono); color: var(--text); font-weight: 600; display: flex; justify-content: space-between; gap: 4px; }
+.job-item .jsub { color: var(--dim); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sidebar-footer {
+  padding: 10px 14px; border-top: 1px solid var(--border); font-size: 10.5px; color: var(--dim); line-height: 1.45;
+}
+.sidebar-footer a { color: var(--cyan); text-decoration: none; cursor: pointer; }
+.sidebar-footer a:hover { text-decoration: underline; }
+
+.main { padding: 14px 16px; overflow: hidden; display: flex; flex-direction: column; min-height: 0; }
+.view { display: none; flex-direction: column; gap: 12px; height: 100%; min-height: 0; }
+.view.active { display: flex; }
+
+.card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 13px;
+  display: flex; flex-direction: column; min-height: 0;
+}
+.card-title { font-size: 11px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--cyan); margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.card-title.violet { color: var(--violet); }
+.card-title.emerald { color: var(--emerald); }
+
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.row-nowrap { display: flex; gap: 8px; align-items: center; }
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; min-height: 0; }
+.grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.grid-kpi { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+.split-main { display: grid; grid-template-columns: 420px 1fr; gap: 12px; flex: 1; min-height: 0; }
+.split-scan { display: grid; grid-template-columns: 260px 1fr; gap: 12px; flex: 1; min-height: 0; }
+.split-inspect { display: grid; grid-template-columns: 1.15fr 420px; gap: 12px; flex: 1; min-height: 0; }
+.split-video { display: grid; grid-template-columns: 1.2fr 440px; gap: 12px; flex: 1; min-height: 0; }
+.scroll-y { overflow-y: auto; min-height: 0; }
+.grow { flex: 1; min-height: 0; }
+
+.field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+.field label { font-size: 11px; color: var(--muted); }
+input[type="text"], input[type="password"], input[type="number"], select, textarea {
+  width: 100%; background: var(--input); color: var(--text); border: 1px solid #2A3244;
+  border-radius: 5px; padding: 7px 9px; font-family: inherit; font-size: 12.5px; outline: none;
+}
+input:focus, select:focus, textarea:focus { border-color: var(--violet); }
+textarea { resize: vertical; font-family: var(--mono); font-size: 12px; }
+.check-row { display: flex; align-items: center; gap: 7px; font-size: 12px; color: #CBD5E1; cursor: pointer; margin: 4px 0; user-select: none; }
+.check-row input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--violet); cursor: pointer; }
+
+.btn {
+  background: var(--violet); color: #FFF; border: none; border-radius: 6px; padding: 8px 14px;
+  font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: background .12s;
+}
+.btn:hover:not(:disabled) { background: var(--violet-h); }
+.btn:disabled { background: #334155; color: var(--muted); cursor: not-allowed; }
+.btn.sec { background: var(--header); border: 1px solid #2E374A; color: var(--text); }
+.btn.sec:hover:not(:disabled) { background: #293142; }
+.btn.danger { background: #7F1D1D; border: 1px solid #DC2626; }
+.btn.danger:hover:not(:disabled) { background: #991B1B; }
+.btn.sm { padding: 4px 9px; font-size: 11px; }
+
+.kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 11px 13px; }
+.kpi .kl { font-size: 10px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
+.kpi .kv { font-size: 21px; font-weight: 700; margin-top: 3px; }
+
+.log-box {
+  flex: 1; min-height: 110px; background: var(--input); border: 1px solid #1E2430; border-radius: 6px;
+  padding: 10px; font-family: var(--mono); font-size: 11.5px; line-height: 1.45; color: #E2E8F0;
+  overflow: auto; white-space: pre-wrap; word-break: break-word; margin: 0;
+}
+
+.table-wrap { flex: 1; min-height: 0; overflow: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--input); }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th { position: sticky; top: 0; background: var(--header); color: var(--emerald); text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--border); font-weight: 600; }
+td { padding: 6px 9px; border-bottom: 1px solid #1A202D; color: #E2E8F0; }
+tr:nth-child(even) td { background: #10151F; }
+tr:hover td { background: #1E2638; }
+
+.hud {
+  background: var(--input); border: 1px solid var(--border); border-radius: 6px; padding: 10px;
+  margin-bottom: 10px; display: none; gap: 12px; align-items: center;
+}
+.hud.visible { display: flex; }
+.hud-body { flex: 1; min-width: 0; }
+.pbar { height: 8px; background: var(--header); border-radius: 4px; overflow: hidden; margin: 6px 0 7px; }
+.pbar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--violet), var(--cyan)); transition: width .2s; }
+.hud-metrics { display: flex; flex-wrap: wrap; gap: 14px; font-family: var(--mono); font-size: 11px; }
+.sample-thumb {
+  width: 82px; height: 82px; border-radius: 6px; border: 1px solid var(--violet);
+  background: var(--bg); object-fit: cover; cursor: pointer; display: none;
+}
+.sample-thumb.visible { display: block; }
+
+.preview-box {
+  flex: 1; min-height: 180px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  display: flex; align-items: center; justify-content: center; overflow: hidden; padding: 6px; position: relative;
+}
+.preview-box img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 4px; }
+.preview-empty { color: var(--dim); font-size: 12px; text-align: center; padding: 16px; }
+
+.banner-local {
+  display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 4px;
+  background: #0D2920; border: 1px solid var(--emerald); color: #34D399; font-size: 10px; font-weight: 700;
+}
+.schedule-box {
+  background: var(--input); border: 1px solid var(--border); border-radius: 6px; padding: 9px 10px;
+  color: var(--emerald); font-size: 12px; margin: 6px 0 8px;
+}
+
+.statusbar {
+  background: var(--sidebar); border-top: 1px solid var(--border); padding: 0 14px;
+  display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--muted);
+}
+
+.modal-bg {
+  position: fixed; inset: 0; background: #000000A8; display: none; align-items: center; justify-content: center; z-index: 50;
+}
+.modal-bg.open { display: flex; }
+.modal {
+  width: min(560px, 92vw); max-height: 85vh; background: var(--panel); border: 1px solid var(--border-hi);
+  border-radius: 10px; padding: 18px; display: flex; flex-direction: column; gap: 12px; overflow: auto;
+}
+.modal h3 { margin: 0; font-size: 15px; }
+
+@media (max-width: 1080px) {
+  .body { grid-template-columns: 195px 1fr; }
+  .split-main, .split-inspect, .split-video, .split-scan, .grid-2 { grid-template-columns: 1fr; }
+  .main { overflow-y: auto; }
+  .view { height: auto; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- TOPBAR -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-hex">&#x2B21;</span>
+      <span>LoRA Forge</span>
+      <span class="brand-sub">— Headless Web Studio (Local CPU / CUDA / Cloud TPU • Haven Ready)</span>
+    </div>
+    <div class="top-actions">
+      <span id="healthPill" class="pill"><span class="dot"></span>Connecting...</span>
+      <button id="authBtn" class="btn sec sm" type="button">API Key</button>
+    </div>
+  </header>
+
+  <div class="body">
+    <!-- SIDEBAR -->
+    <aside class="sidebar">
+      <div class="sidebar-scroll">
+        <div class="sec-label">Pipeline Stages</div>
+        <button class="nav-btn active" data-tab="scan">1. Dataset Scanner</button>
+        <button class="nav-btn" data-tab="prep">2. Prep &amp; Auto-Caption</button>
+        <button class="nav-btn" data-tab="tags">3. Tag Hygiene</button>
+        <button class="nav-btn" data-tab="train">4. Training &amp; Config</button>
+        <button class="nav-btn" data-tab="inspect">5. SafeTensors &amp; Haven</button>
+        <button class="nav-btn" data-tab="video">6. Video LoRA Studio</button>
+
+        <div class="side-card">
+          <h4>Active Dataset</h4>
+          <div class="side-stat">Clean: <strong id="sideClean">—</strong></div>
+          <div class="side-stat">Total: <strong id="sideTotal">—</strong></div>
+          <div class="side-stat">Flagged: <strong id="sideFlagged" style="color:var(--amber)">—</strong></div>
+        </div>
+
+        <div class="side-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+            <h4 style="margin:0;color:var(--violet)">Background Jobs</h4>
+            <button id="refreshJobsBtn" class="btn sec sm" type="button">Refresh</button>
+          </div>
+          <div id="jobsList"><div class="side-stat">No jobs yet.</div></div>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div id="footerVer">v0.3.0 • &copy; 2026 Daniel Elliott / Barrer Software</div>
+        <div>
+          <a id="licenseLink">AGPLv3 | Commercial | Resell</a> &bull;
+          <a href="https://github.com/ssfdre38/lora-forge" target="_blank" rel="noopener">Source</a>
+        </div>
+      </div>
+    </aside>
+
+    <!-- WORKSPACE -->
+    <main class="main">
+      <!-- TAB 1: SCANNER -->
+      <section id="tab-scan" class="view active">
+        <div class="card">
+          <div class="row-nowrap">
+            <input id="scanDir" type="text" placeholder="Server dataset folder path (e.g. /data/dataset or D:\lora-training\set)">
+            <button id="runScanBtn" class="btn" type="button">Scan Dataset</button>
+          </div>
+          <div class="row" style="margin-top:10px;">
+            <label style="color:var(--muted)">Target Res:</label>
+            <select id="scanRes" style="width:92px"><option>512</option><option>768</option><option>1024</option></select>
+            <label style="color:var(--muted)">Min Short Side:</label>
+            <input id="scanMinSide" type="number" value="384" style="width:78px">
+            <label style="color:var(--muted)">Max Aspect:</label>
+            <input id="scanMaxAr" type="text" value="2.2" style="width:66px">
+            <label class="check-row"><input id="scanHash" type="checkbox" checked>SHA-256 Dedupe</label>
+            <label class="check-row"><input id="scanIndex" type="checkbox" checked>Cache Index</label>
+          </div>
+        </div>
+
+        <div class="grid-kpi">
+          <div class="kpi"><div class="kl" style="color:var(--emerald)">Clean Images</div><div id="kpiClean" class="kv">0</div></div>
+          <div class="kpi"><div class="kl" style="color:var(--amber)">Duplicates</div><div id="kpiDupes" class="kv">0</div></div>
+          <div class="kpi"><div class="kl" style="color:var(--cyan)">Video / Animated</div><div id="kpiAnim" class="kv">0</div></div>
+          <div class="kpi"><div class="kl" style="color:#A78BFA">Aspect / Low-Res</div><div id="kpiOutliers" class="kv">0</div></div>
+          <div class="kpi"><div class="kl" style="color:#EC4899">Captioned</div><div id="kpiCap" class="kv">0 / 0</div></div>
+        </div>
+
+        <div class="split-scan">
+          <div class="card">
+            <div class="card-title">Aspect Buckets &amp; Subfolders</div>
+            <pre id="scanBuckets" class="log-box">Run a scan to inspect buckets, subfolders, and extensions.</pre>
+          </div>
+          <div class="card">
+            <div class="card-title">
+              <span>Audited Files (sample up to 250)</span>
+              <input id="scanFilter" type="text" placeholder="Filter rows..." style="width:220px;padding:4px 8px;font-size:11.5px;">
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Relative Path</th><th>Kind</th><th>Dims</th><th>Bucket</th><th>Flags</th></tr></thead>
+                <tbody id="scanTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: PREP & AUTO-CAPTION -->
+      <section id="tab-prep" class="view">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title violet">Dataset Curation &amp; Staging</div>
+            <div class="grid-2" style="gap:8px;">
+              <div class="field"><label>Trigger Token</label><input id="prepTrigger" type="text" value="concept_style"></div>
+              <div class="field"><label>Repeats (Kohya)</label><input id="prepRepeats" type="number" value="5"></div>
+            </div>
+            <div class="field"><label>Source Directory</label><input id="prepSrc" type="text" placeholder="Defaults to Scanned folder"></div>
+            <div class="field"><label>Staged Output Directory</label><input id="prepDst" type="text" placeholder="/data/staged"></div>
+            <div class="grid-2" style="gap:8px;">
+              <div class="field"><label>Layout</label>
+                <select id="prepLayout"><option value="kohya">Kohya (train/N_trigger)</option><option value="flat">Flat Diffusers (images + JSONL)</option></select>
+              </div>
+              <div class="field"><label>Fallback Tags</label><input id="prepFallback" type="text" value="high quality, detailed"></div>
+            </div>
+            <div class="row">
+              <label class="check-row"><input id="prepHardlink" type="checkbox" checked>Hardlink (zero-copy)</label>
+              <label class="check-row"><input id="prepDryRun" type="checkbox">Dry Run</label>
+            </div>
+            <div class="row" style="margin-top:8px;">
+              <button id="runPrepBtn" class="btn" type="button">Stage Curated Dataset</button>
+              <button id="stopPrepBtn" class="btn sec" type="button" disabled>Stop</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Batch Auto-Captioner (WD14 ONNX / VLM)</div>
+            <div class="field"><label>Engine</label>
+              <select id="capEngine">
+                <option value="wd14">Local WD14 Tagger v3 (ONNX — Fast CPU, Zero Refusals)</option>
+                <option value="vlm">Ollama / OpenAI Vision LLM (VLM)</option>
+              </select>
+            </div>
+            <div class="field"><label>Target Directory</label><input id="capDir" type="text" placeholder="Defaults to Scanned or Staged folder"></div>
+            <div id="capWd14Panel">
+              <div class="grid-3">
+                <div class="field"><label>WD14 Model</label>
+                  <select id="capWd14Model">
+                    <option value="swinv2">wd-swinv2-v3</option>
+                    <option value="vit">wd-vit-v3</option>
+                    <option value="convnext">wd-convnext-v3</option>
+                    <option value="eva02">wd-eva02-large-v3</option>
+                  </select>
+                </div>
+                <div class="field"><label>Threshold</label><input id="capThresh" type="text" value="0.35"></div>
+                <div class="field"><label>Max Images (0=all)</label><input id="capMax" type="number" value="0"></div>
+              </div>
+            </div>
+            <div id="capVlmPanel" style="display:none;">
+              <div class="grid-2" style="gap:8px;">
+                <div class="field"><label>Vision Endpoint</label><input id="capEndpoint" type="text" value="http://127.0.0.1:11434"></div>
+                <div class="field"><label>Model Name</label><input id="capModel" type="text" value="auto"></div>
+              </div>
+            </div>
+            <div class="row">
+              <label class="check-row"><input id="capOverwrite" type="checkbox">Overwrite .txt</label>
+              <label class="check-row"><input id="capSkipDupes" type="checkbox" checked>Skip exact dupes</label>
+            </div>
+            <div class="row" style="margin-top:8px;">
+              <button id="runCapBtn" class="btn" type="button">Run Auto-Caption</button>
+              <button id="stopCapBtn" class="btn sec" type="button" disabled>Stop</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card grow">
+          <div class="card-title emerald">Staging &amp; Captioning Live Log</div>
+          <pre id="prepLog" class="log-box">Ready.</pre>
+        </div>
+      </section>
+
+      <!-- TAB 3: TAG HYGIENE -->
+      <section id="tab-tags" class="view">
+        <div class="card">
+          <div class="row-nowrap">
+            <input id="tagDir" type="text" placeholder="Directory containing .txt / .caption sidecars">
+            <button id="analyzeTagsBtn" class="btn" type="button">Analyze Tags</button>
+          </div>
+        </div>
+        <div class="grid-2 grow">
+          <div class="card">
+            <div class="card-title"><span>Tag Frequency Histogram</span><span id="tagSummary" style="color:var(--muted);text-transform:none;font-weight:400;"></span></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Tag</th><th>Count</th><th>Coverage</th></tr></thead>
+                <tbody id="tagsTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-title violet">Bulk Caption Hygiene</div>
+            <div class="field"><label>Ensure Trigger Prefix</label><input id="tagPrepend" type="text" placeholder="e.g. concept_style"></div>
+            <div class="field">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <label>Strip Unwanted Tags (comma-separated)</label>
+                <button id="loadNoiseBtn" class="btn sec sm" type="button">Load Detected Noise</button>
+              </div>
+              <textarea id="tagStrip" rows="2" placeholder="watermark, signature, twitter username"></textarea>
+            </div>
+            <div class="field"><label>Find &amp; Replace Pairs (old=new; ...)</label><input id="tagReplace" type="text" placeholder="dark_armor=dark armor"></div>
+            <div class="row">
+              <label class="check-row"><input id="tagDedupe" type="checkbox" checked>Deduplicate</label>
+              <label class="check-row"><input id="tagSpaces" type="checkbox">Underscores &rarr; spaces</label>
+              <label class="check-row"><input id="tagJsonl" type="checkbox" checked>Sync JSONL</label>
+            </div>
+            <div class="row" style="margin:8px 0;">
+              <button id="dryTagBtn" class="btn sec" type="button">Dry-Run Preview</button>
+              <button id="applyTagBtn" class="btn" type="button">Apply Hygiene</button>
+            </div>
+            <pre id="tagLog" class="log-box">Ready.</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: TRAINING & CONFIG -->
+      <section id="tab-train" class="view">
+        <div class="split-main">
+          <div class="card scroll-y">
+            <div class="card-title violet">Architecture &amp; Compute</div>
+            <div class="grid-2" style="gap:8px;">
+              <div class="field"><label>Model Name</label><input id="trName" type="text" value="lora_model_v1"></div>
+              <div class="field"><label>Trigger Token</label><input id="trTrigger" type="text" value="concept_style"></div>
+            </div>
+            <div class="field"><label>Base Architecture</label>
+              <select id="trArch">
+                <option value="sd15">Stable Diffusion 1.5 (512px)</option>
+                <option value="sdxl">Stable Diffusion XL (1024px)</option>
+                <option value="ponyxl">Pony Diffusion V6 XL</option>
+                <option value="flux1">FLUX.1-dev (1024px bf16)</option>
+                <option value="wan21">Wan 2.1 T2V (Video LoRA)</option>
+                <option value="wan22">Wan 2.2 TI2V (Video LoRA)</option>
+                <option value="ltx2">LTX-2.3 / LTX-2.5 (Video LoRA)</option>
+              </select>
+            </div>
+            <div class="field"><label>Compute Backend</label>
+              <select id="trBackend">
+                <option value="cpu">Local CPU / Auto-GPU (PyTorch + diffusers)</option>
+                <option value="cuda">CUDA GPU (sd-scripts / musubi-tuner)</option>
+                <option value="tpu">Cloud TPU (v5litepod / v6e + torch_xla)</option>
+              </select>
+            </div>
+            <div class="field"><label>Base Model ID / Local .safetensors (blank = arch default)</label><input id="trBaseModel" type="text" placeholder="e.g. runwayml/stable-diffusion-v1-5"></div>
+            <div class="grid-4">
+              <div class="field"><label>Res</label><input id="trRes" type="number" value="512"></div>
+              <div class="field"><label>Rank</label><input id="trRank" type="number" value="16"></div>
+              <div class="field"><label>Alpha</label><input id="trAlpha" type="number" value="16"></div>
+              <div class="field"><label>Epochs</label><input id="trEpochs" type="number" value="10"></div>
+            </div>
+            <div class="grid-3">
+              <div class="field"><label>Batch</label><input id="trBatch" type="number" value="1"></div>
+              <div class="field"><label>Grad Accum</label><input id="trGrad" type="number" value="4"></div>
+              <div class="field"><label>UNet LR</label><input id="trLr" type="text" value="1e-4"></div>
+            </div>
+
+            <!-- GCP/TPU ONLY -->
+            <div id="trGcpPanel" style="display:none;border-top:1px solid var(--border);padding-top:8px;margin-top:4px;">
+              <div class="card-title" style="margin-bottom:6px;">GCP / Cloud TPU Target</div>
+              <div class="field"><label>GCP Project ID</label><input id="trGcpProj" type="text" value="my-gcp-project"></div>
+              <div class="grid-2" style="gap:8px;">
+                <div class="field"><label>GCP Zone</label><input id="trGcpZone" type="text" value="us-central1-a"></div>
+                <div class="field"><label>TPU Type</label><input id="trTpuType" type="text" value="v5litepod-1"></div>
+              </div>
+              <div class="field"><label>GCS Bucket URI</label><input id="trGcs" type="text" value="gs://my-lora-bucket"></div>
+            </div>
+
+            <div id="trSchedule" class="schedule-box">Click Preview Bundle or Run Training.</div>
+            <button id="emitPreviewBtn" class="btn sec" type="button" style="margin-bottom:10px;">Preview Generated Scripts</button>
+
+            <!-- LOCAL RUNNER -->
+            <div id="trLocalPanel" style="border:1px solid var(--emerald);border-radius:6px;padding:10px;background:var(--input);">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                <span style="font-size:10.5px;font-weight:700;color:var(--cyan);">LOCAL SERVER RUNNER</span>
+                <span class="banner-local">100% LOCAL • ZERO CLOUD</span>
+              </div>
+              <div class="field"><label>Dataset Directory</label><input id="trDataDir" type="text" placeholder="Path to captioned dataset"></div>
+              <div class="field"><label>Work / Checkpoints Directory</label><input id="trWorkDir" type="text" placeholder="Path to save cache_cpu &amp; output"></div>
+              <div class="grid-2" style="gap:8px;">
+                <div class="field"><label>Max Steps (0=all)</label><input id="trMaxSteps" type="number" value="1000"></div>
+                <div class="field"><label>Save Every Steps</label><input id="trSaveEvery" type="number" value="250"></div>
+              </div>
+              <div class="grid-2" style="gap:8px;">
+                <div class="field"><label>Checkpoint Sample Prompt</label><input id="trSamplePrompt" type="text" placeholder="Optional PNG preview prompt"></div>
+                <div class="field"><label>Sample Steps</label><input id="trSampleSteps" type="number" value="12"></div>
+              </div>
+              <div class="row">
+                <label class="check-row"><input id="trResume" type="checkbox" checked>Auto-Resume</label>
+                <label class="check-row"><input id="trBucketing" type="checkbox">Aspect Bucketing</label>
+              </div>
+              <div class="row" style="margin-top:8px;">
+                <button id="startTrainBtn" class="btn" type="button">Run Training Job</button>
+                <button id="stopTrainBtn" class="btn danger" type="button" disabled>Stop &amp; Save</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <div class="row">
+                <span>Training Output / Scripts</span>
+                <select id="emitFileSelect" style="width:230px;padding:4px 8px;font-size:11.5px;"></select>
+              </div>
+              <button id="openTrainedBtn" class="btn sm" type="button" style="display:none;">Inspect Output in Tab 5 &rarr;</button>
+            </div>
+
+            <div id="trainHud" class="hud">
+              <div class="hud-body">
+                <div style="display:flex;justify-content:space-between;font-size:11px;">
+                  <strong id="hudPhase" style="color:var(--cyan);">INITIALIZING</strong>
+                  <span id="hudEta" style="font-family:var(--mono);color:var(--emerald);">ETA —</span>
+                </div>
+                <div class="pbar"><div id="hudBar" class="pbar-fill"></div></div>
+                <div class="hud-metrics">
+                  <span id="hudStep">Step: —</span>
+                  <span id="hudLoss" style="color:#A78BFA;">Loss / EMA: —</span>
+                  <span id="hudLr" style="color:var(--muted);">LR: —</span>
+                  <span id="hudSpeed" style="color:var(--cyan);">Speed: —</span>
+                </div>
+              </div>
+              <img id="hudSampleImg" class="sample-thumb" alt="Latest checkpoint sample" title="Click to view full-size checkpoint preview">
+            </div>
+
+            <pre id="trainLog" class="log-box">Select parameters and click Preview Generated Scripts or Run Training Job.</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: SAFETENSORS & HAVEN -->
+      <section id="tab-inspect" class="view">
+        <div class="card">
+          <div class="row-nowrap">
+            <input id="inspPath" type="text" placeholder="Server path to .safetensors LoRA file">
+            <button id="runInspBtn" class="btn" type="button">Inspect Adapter</button>
+            <button id="runSidecarBtn" class="btn sec" type="button">Write Haven .json</button>
+          </div>
+          <div class="row-nowrap" style="margin-top:8px;">
+            <input id="convOutPath" type="text" placeholder="PEFT -> Haven output .safetensors path (optional)">
+            <input id="inspTrigger" type="text" placeholder="Trigger override (optional)" style="width:230px">
+            <button id="runConvBtn" class="btn sec" type="button">Convert PEFT &rarr; Haven</button>
+          </div>
+        </div>
+
+        <div class="split-inspect">
+          <div class="card">
+            <div class="card-title">SafeTensors Header &amp; Metadata Audit</div>
+            <pre id="inspOut" class="log-box">Enter a .safetensors path and click Inspect Adapter.</pre>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Live Haven Diffusion Bridge</div>
+            <div class="row-nowrap" style="margin-bottom:8px;">
+              <input id="havenUrl" type="text" value="http://127.0.0.1:1234">
+              <button id="probeHavenBtn" class="btn sec" type="button">Probe Haven</button>
+            </div>
+            <pre id="havenTel" class="log-box" style="flex:0 0 120px;margin-bottom:10px;">Click Probe Haven to verify live sd-server LoRA discovery.</pre>
+            <div class="row-nowrap" style="margin-bottom:8px;">
+              <input id="havenLora" type="text" placeholder="LoRA name (auto-filled on inspect)" style="width:140px">
+              <input id="havenPrompt" type="text" value="cinematic portrait, high detail">
+              <input id="havenWt" type="text" value="0.8" style="width:56px">
+              <button id="havenRenderBtn" class="btn" type="button">Render</button>
+            </div>
+            <div class="preview-box">
+              <span id="havenEmpty" class="preview-empty">Click Render to smoke-test a deployed LoRA live on Haven Diffusion.</span>
+              <img id="havenImg" alt="Haven smoke-test render" style="display:none;">
+            </div>
+            <div class="row" style="margin-top:8px;justify-content:flex-end;">
+              <a id="havenDlBtn" class="btn sec sm" download="haven_smoke.png" style="display:none;text-decoration:none;">Download PNG</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: VIDEO LORA STUDIO -->
+      <section id="tab-video" class="view">
+        <div class="card">
+          <div class="row-nowrap">
+            <input id="vidSrcDir" type="text" placeholder="Folder containing MP4, WebM, MOV, MKV, GIF, or APNG clips">
+            <button id="scanVidBtn" class="btn" type="button">Scan Video &amp; GIF Clips</button>
+          </div>
+          <div id="vidSummary" style="color:var(--muted);font-size:11.5px;margin-top:7px;">Scans clips via ffprobe, extracts keyframes for WD14/VLM consensus captioning, and normalizes 16px-aligned H.264 clips for Wan 2.1/2.2 &amp; LTX-2.</div>
+        </div>
+
+        <div class="split-video">
+          <div class="card">
+            <div class="card-title">Audited Video &amp; Animated Clips</div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Clip Path</th><th>Codec</th><th>Dims</th><th>FPS</th><th>Dur</th><th>Cap</th><th>Flags</th></tr></thead>
+                <tbody id="vidTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title violet">Video Staging &amp; Keyframe Captioning</div>
+            <div class="grid-2" style="gap:8px;">
+              <div class="field"><label>Trigger Token</label><input id="vidTrigger" type="text" value="motion_style"></div>
+              <div class="field"><label>Caption Engine</label>
+                <select id="vidEngine"><option value="wd14">WD14 ONNX (Consensus)</option><option value="vlm">Ollama / OpenAI VLM</option></select>
+              </div>
+            </div>
+            <div class="field"><label>Staged Output Directory</label><input id="vidOutDir" type="text" placeholder="/data/video_staged"></div>
+            <div class="grid-4">
+              <div class="field"><label>Width</label><input id="vidW" type="number" value="832"></div>
+              <div class="field"><label>Height</label><input id="vidH" type="number" value="480"></div>
+              <div class="field"><label>FPS</label><input id="vidFps" type="number" value="16"></div>
+              <div class="field"><label>Frames</label><input id="vidFrames" type="number" value="49"></div>
+            </div>
+            <div class="row">
+              <label class="check-row"><input id="vidTranscode" type="checkbox" checked>Normalize H.264 (16px aligned)</label>
+              <label class="check-row"><input id="vidStripAudio" type="checkbox" checked>Strip audio</label>
+            </div>
+            <div class="grid-2" style="gap:8px;margin:8px 0;">
+              <button id="vidCapBtn" class="btn" type="button">Caption Clips</button>
+              <button id="vidStageBtn" class="btn" type="button">Stage Video Dataset</button>
+              <button id="vidStopBtn" class="btn sec" type="button" disabled>Stop</button>
+              <button id="vidToTrainBtn" class="btn sec" type="button">Train in Tab 4 &rarr;</button>
+            </div>
+            <div class="card-title emerald" style="margin-bottom:6px;">Video Processing Log</div>
+            <pre id="vidLog" class="log-box">Ready.</pre>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <footer class="statusbar">
+    <span id="statusText">Ready — LoRA Forge Headless Web Studio</span>
+    <span id="statusMeta" style="font-family:var(--mono);color:var(--dim);"></span>
+  </footer>
+</div>
+
+<!-- API KEY MODAL -->
+<div id="authModal" class="modal-bg">
+  <div class="modal">
+    <h3>API Authentication</h3>
+    <div style="color:var(--muted);font-size:12px;">Enter the Bearer token configured with <code style="font-family:var(--mono)">--api-key</code> or <code style="font-family:var(--mono)">LORAFORGE_API_KEY</code>. Stored only in browser <code style="font-family:var(--mono)">sessionStorage</code>.</div>
+    <div class="field"><label>Bearer API Key</label><input id="apiKeyInput" type="password" placeholder="Paste API key..."></div>
+    <div class="row" style="justify-content:flex-end;">
+      <button id="clearKeyBtn" class="btn sec" type="button">Clear</button>
+      <button id="closeAuthBtn" class="btn sec" type="button">Cancel</button>
+      <button id="saveKeyBtn" class="btn" type="button">Save Key</button>
+    </div>
+  </div>
+</div>
+
+<!-- LICENSE MODAL -->
+<div id="licenseModal" class="modal-bg">
+  <div class="modal">
+    <h3>LoRA Forge Licensing (AGPLv3 Section 13 Notice)</h3>
+    <pre id="licenseBody" class="log-box" style="min-height:220px;">Loading /api/license...</pre>
+    <div class="row" style="justify-content:flex-end;">
+      <button id="closeLicenseBtn" class="btn" type="button">Close</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    apiKey: sessionStorage.getItem('loraforge_api_key') || '',
+    scanRows: [],
+    detectedNoise: [],
+    emittedFiles: {},
+    activeTrainJobId: null,
+    activePrepJobId: null,
+    activeVidJobId: null,
+    lastTrainedPath: null,
+    sampleObjectUrl: null,
+    sseAbort: null
+  };
+
+  function setStatus(msg) { $('statusText').textContent = msg; }
+  function authHeaders(extra = {}) {
+    const h = { ...extra };
+    if (state.apiKey) h['Authorization'] = 'Bearer ' + state.apiKey;
+    return h;
+  }
+
+  async function apiJson(path, opts = {}) {
+    const res = await fetch(path, {
+      ...opts,
+      headers: authHeaders(opts.body ? { 'Content-Type': 'application/json', ...(opts.headers || {}) } : (opts.headers || {}))
+    });
+    if (res.status === 401) {
+      openModal('authModal');
+      throw new Error('Unauthorized (401) — enter your API key.');
+    }
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
+
+  function appendLog(el, line) {
+    if (el.textContent.length > 140000) {
+      el.textContent = '[... earlier lines trimmed ...]\n' + el.textContent.slice(-95000);
+    }
+    el.textContent += (el.textContent && !el.textContent.endsWith('\n') ? '\n' : '') + line + '\n';
+    el.scrollTop = el.scrollHeight;
+  }
+
+  async function streamJobSse(jobId, logEl, onLine, onSample, onDone) {
+    if (state.sseAbort) state.sseAbort.abort();
+    const ac = new AbortController();
+    state.sseAbort = ac;
+    try {
+      const res = await fetch('/api/jobs/' + encodeURIComponent(jobId) + '/events', {
+        headers: authHeaders({ Accept: 'text/event-stream' }),
+        signal: ac.signal
+      });
+      if (!res.ok) throw new Error('SSE HTTP ' + res.status);
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      let evType = 'message';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, idx).replace(/\r$/, '');
+          buf = buf.slice(idx + 1);
+          if (line.startsWith('event:')) {
+            evType = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            const payloadStr = line.slice(5).trim();
+            let obj = null;
+            try { obj = JSON.parse(payloadStr); } catch { obj = { line: payloadStr }; }
+            if (evType === 'log' && obj && obj.line) {
+              appendLog(logEl, obj.line);
+              if (onLine) onLine(obj.line);
+            } else if (evType === 'sample' && obj && obj.sample_url) {
+              if (onSample) onSample(obj);
+            } else if (evType === 'done') {
+              if (onDone) onDone(obj);
+              refreshJobs();
+              return;
+            }
+          }
+        }
+      }
+    } catch (ex) {
+      if (ex.name !== 'AbortError') appendLog(logEl, '[SSE Error] ' + ex.message);
+    }
+  }
+
+  // Navigation
+  document.querySelectorAll('.nav-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.nav-btn').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'));
+      btn.classList.add('active');
+      const v = $('tab-' + btn.dataset.tab);
+      if (v) v.classList.add('active');
+    });
+  });
+
+  function switchTab(name) {
+    const btn = document.querySelector('.nav-btn[data-tab="' + name + '"]');
+    if (btn) btn.click();
+  }
+
+  // Modals
+  function openModal(id) { $(id).classList.add('open'); }
+  function closeModal(id) { $(id).classList.remove('open'); }
+  $('authBtn').addEventListener('click', () => { $('apiKeyInput').value = state.apiKey; openModal('authModal'); });
+  $('closeAuthBtn').addEventListener('click', () => closeModal('authModal'));
+  $('clearKeyBtn').addEventListener('click', () => {
+    state.apiKey = ''; sessionStorage.removeItem('loraforge_api_key'); $('apiKeyInput').value = '';
+    closeModal('authModal'); checkHealth();
+  });
+  $('saveKeyBtn').addEventListener('click', () => {
+    state.apiKey = $('apiKeyInput').value.trim();
+    if (state.apiKey) sessionStorage.setItem('loraforge_api_key', state.apiKey);
+    else sessionStorage.removeItem('loraforge_api_key');
+    closeModal('authModal'); checkHealth(); refreshJobs();
+  });
+  $('licenseLink').addEventListener('click', async () => {
+    openModal('licenseModal');
+    try {
+      const lic = await fetch('/api/license').then((r) => r.json());
+      $('licenseBody').textContent = JSON.stringify(lic, null, 2);
+    } catch (ex) { $('licenseBody').textContent = 'Error loading /api/license: ' + ex.message; }
+  });
+  $('closeLicenseBtn').addEventListener('click', () => closeModal('licenseModal'));
+
+  // Health & Jobs
+  async function checkHealth() {
+    const pill = $('healthPill');
+    try {
+      const h = await fetch('/api/health').then((r) => r.json());
+      pill.className = 'pill ' + (h.auth_required && !state.apiKey ? 'warn' : 'ok');
+      pill.textContent = '';
+      const dot = document.createElement('span'); dot.className = 'dot';
+      pill.appendChild(dot);
+      pill.appendChild(document.createTextNode(
+        (h.auth_required && !state.apiKey ? 'AUTH REQUIRED' : 'ONLINE') + ' • v' + (h.version || '0.3.0') + ' • ' + (h.cpu_logical_cores || '?') + 'T'
+      ));
+      $('footerVer').textContent = 'v' + (h.version || '0.3.0') + ' • © 2026 Daniel Elliott / Barrer Software';
+      $('statusMeta').textContent = (h.os || '') + ' | active jobs: ' + (h.active_jobs || 0);
+      if (h.auth_required && !state.apiKey) openModal('authModal');
+    } catch {
+      pill.className = 'pill err';
+      pill.textContent = 'OFFLINE';
+    }
+  }
+
+  async function refreshJobs() {
+    try {
+      const data = await apiJson('/api/jobs');
+      const wrap = $('jobsList');
+      wrap.textContent = '';
+      const list = (data.jobs || []).slice(0, 8);
+      if (!list.length) {
+        const d = document.createElement('div'); d.className = 'side-stat'; d.textContent = 'No jobs yet.';
+        wrap.appendChild(d); return;
+      }
+      for (const j of list) {
+        const card = document.createElement('div'); card.className = 'job-item';
+        const top = document.createElement('div'); top.className = 'jid';
+        const k = document.createElement('span'); k.textContent = j.kind;
+        const st = document.createElement('span'); st.textContent = j.status;
+        st.style.color = j.status === 'completed' ? 'var(--emerald)' : j.status === 'failed' ? 'var(--danger)' : j.status === 'running' ? 'var(--cyan)' : 'var(--amber)';
+        top.append(k, st);
+        const sub = document.createElement('div'); sub.className = 'jsub'; sub.textContent = j.summary || j.error || j.id;
+        card.append(top, sub);
+        card.addEventListener('click', () => attachToJob(j));
+        wrap.appendChild(card);
+      }
+    } catch { /* ignore when unauthenticated */ }
+  }
+  $('refreshJobsBtn').addEventListener('click', refreshJobs);
+
+  function attachToJob(j) {
+    if (j.kind === 'train-cpu') {
+      switchTab('train');
+      state.activeTrainJobId = j.id;
+      $('trainHud').classList.add('visible');
+      $('trainLog').textContent = '[Attached to job ' + j.id + ' (' + j.status + ')]\n';
+      $('stopTrainBtn').disabled = !(j.status === 'running' || j.status === 'queued');
+      if (j.latest_sample_url) loadJobSample(j.latest_sample_url);
+      streamJobSse(j.id, $('trainLog'), handleTrainLine, (s) => loadJobSample(s.sample_url), handleTrainDone);
+    } else if (j.kind === 'video-caption' || j.kind === 'video-prep') {
+      switchTab('video');
+      state.activeVidJobId = j.id;
+      $('vidLog').textContent = '[Attached to job ' + j.id + ']\n';
+      $('vidStopBtn').disabled = !(j.status === 'running' || j.status === 'queued');
+      streamJobSse(j.id, $('vidLog'), null, null, () => { $('vidStopBtn').disabled = true; });
+    } else {
+      switchTab('prep');
+      state.activePrepJobId = j.id;
+      $('prepLog').textContent = '[Attached to job ' + j.id + ']\n';
+      $('stopPrepBtn').disabled = !(j.status === 'running' || j.status === 'queued');
+      streamJobSse(j.id, $('prepLog'), null, null, () => { $('stopPrepBtn').disabled = true; $('stopCapBtn').disabled = true; });
+    }
+  }
+
+  // TAB 1: SCANNER
+  function renderScanRows() {
+    const q = $('scanFilter').value.trim().toLowerCase();
+    const tbody = $('scanTableBody');
+    tbody.textContent = '';
+    const rows = q ? state.scanRows.filter((r) => (r.relative_path || '').toLowerCase().includes(q) || String(r.flags || '').toLowerCase().includes(q)) : state.scanRows;
+    for (const r of rows.slice(0, 250)) {
+      const tr = document.createElement('tr');
+      const cells = [
+        r.relative_path || '',
+        r.kind || '',
+        r.width > 0 ? (r.width + 'x' + r.height) : '—',
+        r.bucket_label || '—',
+        r.flags || 'None'
+      ];
+      for (const txt of cells) { const td = document.createElement('td'); td.textContent = txt; tr.appendChild(td); }
+      tbody.appendChild(tr);
+    }
+  }
+  $('scanFilter').addEventListener('input', renderScanRows);
+
+  $('runScanBtn').addEventListener('click', async () => {
+    const dir = $('scanDir').value.trim();
+    if (!dir) { setStatus('Enter a server dataset directory path first.'); return; }
+    $('runScanBtn').disabled = true; setStatus('Scanning ' + dir + '...');
+    try {
+      const r = await apiJson('/api/scan', {
+        method: 'POST',
+        body: JSON.stringify({
+          directory: dir,
+          resolution: Number($('scanRes').value) || 512,
+          min_side: Number($('scanMinSide').value) || 384,
+          max_aspect: Number($('scanMaxAr').value) || 2.2,
+          hash: $('scanHash').checked,
+          use_index: $('scanIndex').checked,
+          max_entries: 250
+        })
+      });
+      $('kpiClean').textContent = (r.curated_clean_count ?? 0).toLocaleString();
+      $('kpiDupes').textContent = (r.duplicate_count ?? 0).toLocaleString();
+      $('kpiAnim').textContent = (r.animated_or_video_count ?? 0).toLocaleString();
+      $('kpiOutliers').textContent = ((r.low_res_count ?? 0) + (r.extreme_aspect_count ?? 0)).toLocaleString();
+      $('kpiCap').textContent = (r.images_with_captions ?? 0).toLocaleString() + ' / ' + (r.static_image_count ?? 0).toLocaleString();
+      $('sideClean').textContent = (r.curated_clean_count ?? 0).toLocaleString();
+      $('sideTotal').textContent = (r.total_files ?? 0).toLocaleString();
+      $('sideFlagged').textContent = ((r.total_files ?? 0) - (r.curated_clean_count ?? 0)).toLocaleString();
+
+      let btxt = 'TOP ASPECT BUCKETS:\n';
+      for (const [k, v] of Object.entries(r.bucket_counts || {})) btxt += '  ' + k.padEnd(10) + ': ' + v + '\n';
+      btxt += '\nSUBFOLDERS:\n';
+      for (const [k, v] of Object.entries(r.subfolder_clean_counts || {})) btxt += '  ' + k + ': ' + v + '\n';
+      $('scanBuckets').textContent = btxt;
+      state.scanRows = r.entries || [];
+      renderScanRows();
+
+      if (!$('prepSrc').value) $('prepSrc').value = dir;
+      if (!$('capDir').value) $('capDir').value = dir;
+      if (!$('tagDir').value) $('tagDir').value = dir;
+      if (!$('trDataDir').value) $('trDataDir').value = dir;
+      setStatus('Scan complete: ' + (r.curated_clean_count ?? 0) + ' clean candidates.');
+    } catch (ex) { setStatus('Scan error: ' + ex.message); }
+    finally { $('runScanBtn').disabled = false; }
+  });
+
+  // TAB 2: PREP & CAPTION
+  $('capEngine').addEventListener('change', () => {
+    const isWd14 = $('capEngine').value === 'wd14';
+    $('capWd14Panel').style.display = isWd14 ? '' : 'none';
+    $('capVlmPanel').style.display = isWd14 ? 'none' : '';
+  });
+
+  $('runPrepBtn').addEventListener('click', async () => {
+    const src = $('prepSrc').value.trim() || $('scanDir').value.trim();
+    const dst = $('prepDst').value.trim();
+    if (!src || !dst) { setStatus('Specify both Source and Staged Output directories.'); return; }
+    $('prepLog').textContent = '[Starting staging job...]\n';
+    try {
+      const job = await apiJson('/api/jobs/prep', {
+        method: 'POST',
+        body: JSON.stringify({
+          source_directory: src, output_directory: dst,
+          trigger: $('prepTrigger').value.trim(),
+          repeats: Number($('prepRepeats').value) || 5,
+          flat: $('prepLayout').value === 'flat',
+          hardlink: $('prepHardlink').checked,
+          fallback_tags: $('prepFallback').value.trim(),
+          dry_run: $('prepDryRun').checked
+        })
+      });
+      state.activePrepJobId = job.job_id;
+      $('stopPrepBtn').disabled = false;
+      refreshJobs();
+      streamJobSse(job.job_id, $('prepLog'), null, null, (d) => {
+        $('stopPrepBtn').disabled = true;
+        setStatus('Prep job ' + (d.status || 'done') + ': ' + (d.summary || ''));
+      });
+    } catch (ex) { appendLog($('prepLog'), '[Error] ' + ex.message); }
+  });
+
+  $('runCapBtn').addEventListener('click', async () => {
+    const dir = $('capDir').value.trim() || $('prepDst').value.trim() || $('scanDir').value.trim();
+    if (!dir) { setStatus('Specify Target Directory for auto-captioning.'); return; }
+    const isWd14 = $('capEngine').value === 'wd14';
+    $('prepLog').textContent = '[Starting ' + (isWd14 ? 'WD14 ONNX' : 'VLM') + ' captioning job...]\n';
+    try {
+      const endpoint = isWd14 ? '/api/jobs/wd14' : '/api/jobs/caption';
+      const body = isWd14
+        ? {
+            directory: dir, trigger: $('prepTrigger').value.trim(),
+            model: $('capWd14Model').value, threshold: Number($('capThresh').value) || 0.35,
+            max_images: Number($('capMax').value) || 0,
+            overwrite: $('capOverwrite').checked, include_dupes: !$('capSkipDupes').checked
+          }
+        : {
+            directory: dir, trigger: $('prepTrigger').value.trim(),
+            endpoint: $('capEndpoint').value.trim(), model: $('capModel').value.trim(),
+            max_images: Number($('capMax').value) || 0,
+            overwrite: $('capOverwrite').checked, include_dupes: !$('capSkipDupes').checked
+          };
+      const job = await apiJson(endpoint, { method: 'POST', body: JSON.stringify(body) });
+      state.activePrepJobId = job.job_id;
+      $('stopCapBtn').disabled = false;
+      refreshJobs();
+      streamJobSse(job.job_id, $('prepLog'), null, null, (d) => {
+        $('stopCapBtn').disabled = true;
+        setStatus('Caption job ' + (d.status || 'done') + ': ' + (d.summary || ''));
+      });
+    } catch (ex) { appendLog($('prepLog'), '[Error] ' + ex.message); }
+  });
+
+  async function stopJob(id) {
+    if (!id) return;
+    try { await apiJson('/api/jobs/' + encodeURIComponent(id) + '/stop', { method: 'POST' }); setStatus('Graceful stop signaled for ' + id); }
+    catch (ex) { setStatus('Stop error: ' + ex.message); }
+  }
+  $('stopPrepBtn').addEventListener('click', () => stopJob(state.activePrepJobId));
+  $('stopCapBtn').addEventListener('click', () => stopJob(state.activePrepJobId));
+
+  // TAB 3: TAG HYGIENE
+  $('analyzeTagsBtn').addEventListener('click', async () => {
+    const dir = $('tagDir').value.trim() || $('scanDir').value.trim();
+    if (!dir) { setStatus('Enter a caption directory first.'); return; }
+    try {
+      const r = await apiJson('/api/tags/analyze', { method: 'POST', body: JSON.stringify({ directory: dir, top: 150 }) });
+      $('tagSummary').textContent = (r.total_caption_files ?? 0) + ' files • ' + (r.unique_tag_count ?? 0) + ' unique tags';
+      state.detectedNoise = r.detected_noise_tags || [];
+      const tb = $('tagsTableBody'); tb.textContent = '';
+      for (const t of (r.top_tags || [])) {
+        const tr = document.createElement('tr');
+        for (const v of [t.tag, String(t.count), (t.coverage_percent ?? 0).toFixed(1) + '%']) {
+          const td = document.createElement('td'); td.textContent = v; tr.appendChild(td);
+        }
+        tb.appendChild(tr);
+      }
+      setStatus('Analyzed ' + (r.total_caption_files ?? 0) + ' caption files.');
+    } catch (ex) { $('tagLog').textContent = 'Error: ' + ex.message; }
+  });
+  $('loadNoiseBtn').addEventListener('click', () => {
+    if (state.detectedNoise.length) $('tagStrip').value = state.detectedNoise.join(', ');
+  });
+  async function runTagHygiene(dryRun) {
+    const dir = $('tagDir').value.trim() || $('scanDir').value.trim();
+    if (!dir) { setStatus('Enter a caption directory first.'); return; }
+    const strip = $('tagStrip').value.split(/[,;\n]+/).map((s) => s.trim()).filter(Boolean);
+    try {
+      const r = await apiJson('/api/tags/apply', {
+        method: 'POST',
+        body: JSON.stringify({
+          directory: dir,
+          prepend_trigger: $('tagPrepend').value.trim(),
+          strip_tags: strip,
+          replace: $('tagReplace').value.trim(),
+          dedupe: $('tagDedupe').checked,
+          underscores_to_spaces: $('tagSpaces').checked,
+          sync_jsonl: $('tagJsonl').checked,
+          dry_run: dryRun
+        })
+      });
+      $('tagLog').textContent = JSON.stringify(r, null, 2);
+      setStatus((dryRun ? 'Dry-run: ' : 'Applied: ') + (r.files_modified ?? 0) + ' files.');
+    } catch (ex) { $('tagLog').textContent = 'Error: ' + ex.message; }
+  }
+  $('dryTagBtn').addEventListener('click', () => runTagHygiene(true));
+  $('applyTagBtn').addEventListener('click', () => runTagHygiene(false));
+
+  // TAB 4: TRAINING & CONFIG
+  function updateTrainPanels() {
+    const b = $('trBackend').value;
+    $('trGcpPanel').style.display = b === 'tpu' ? '' : 'none';
+    $('trLocalPanel').style.display = b === 'cpu' ? '' : 'none';
+  }
+  $('trBackend').addEventListener('change', updateTrainPanels);
+  updateTrainPanels();
+
+  function buildTrainPayload() {
+    return {
+      arch: $('trArch').value,
+      backend: $('trBackend').value,
+      name: $('trName').value.trim() || 'lora_model_v1',
+      trigger: $('trTrigger').value.trim() || 'concept_style',
+      base_model: $('trBaseModel').value.trim() || undefined,
+      resolution: Number($('trRes').value) || 512,
+      rank: Number($('trRank').value) || 16,
+      alpha: Number($('trAlpha').value) || 16,
+      epochs: Number($('trEpochs').value) || 10,
+      batch_size: Number($('trBatch').value) || 1,
+      grad_accum: Number($('trGrad').value) || 4,
+      lr: Number($('trLr').value) || 1e-4,
+      gcp_project: $('trGcpProj').value.trim(),
+      gcp_zone: $('trGcpZone').value.trim(),
+      tpu_type: $('trTpuType').value.trim(),
+      gcs_bucket: $('trGcs').value.trim()
+    };
+  }
+
+  $('emitPreviewBtn').addEventListener('click', async () => {
+    try {
+      const r = await apiJson('/api/emit', { method: 'POST', body: JSON.stringify(buildTrainPayload()) });
+      state.emittedFiles = r.files || {};
+      const sel = $('emitFileSelect'); sel.textContent = '';
+      for (const k of Object.keys(state.emittedFiles)) {
+        const opt = document.createElement('option'); opt.value = k; opt.textContent = k; sel.appendChild(opt);
+      }
+      if (sel.options.length) $('trainLog').textContent = state.emittedFiles[sel.value] || '';
+      $('trSchedule').textContent = 'Schedule: ' + (r.total_steps ?? 0).toLocaleString() + ' steps | Eff. Batch ' + (r.effective_batch_size ?? 1) + ' | Est. ~' + Number(r.estimated_vram_gb || 0).toFixed(1) + ' GB';
+      setStatus('Generated ' + Object.keys(state.emittedFiles).length + ' scripts.');
+    } catch (ex) { setStatus('Emit error: ' + ex.message); }
+  });
+  $('emitFileSelect').addEventListener('change', () => {
+    const k = $('emitFileSelect').value;
+    if (k && state.emittedFiles[k]) $('trainLog').textContent = state.emittedFiles[k];
+  });
+
+  const rxCache = /Cached\s+(\d+)\/(\d+)\s+\(([\d.]+)%\s*\|\s*([^|]+?)\s*\|\s*ETA\s+([^)]+)\)/;
+  const rxStep = /epoch=(\d+)\/(\d+)\s+step=(\d+)\/(\d+)\s+loss=([0-9.eE+-]+)(?:\s+ema=([0-9.eE+-]+))?\s+lr=([0-9.eE+-]+)\s+speed=([0-9.]+)\s+step\/s\s+eta=([^\s]+)/;
+  const rxSaved = /->\s*([^\r\n]+\.safetensors)\b/i;
+
+  function handleTrainLine(line) {
+    let m = rxCache.exec(line);
+    if (m) {
+      const pct = Math.min(100, Math.max(0, Number(m[3]) || 0));
+      $('hudPhase').textContent = 'PHASE 1 • CACHING LATENTS & TEXT EMBEDDINGS';
+      $('hudBar').style.width = pct.toFixed(1) + '%';
+      $('hudStep').textContent = 'Cached: ' + m[1] + '/' + m[2] + ' (' + pct.toFixed(1) + '%)';
+      $('hudSpeed').textContent = 'Speed: ' + m[4].trim();
+      $('hudEta').textContent = 'ETA ' + m[5].trim();
+      return;
+    }
+    m = rxStep.exec(line);
+    if (m) {
+      const pct = Math.min(100, Math.max(0, (Number(m[3]) / Math.max(1, Number(m[4]))) * 100));
+      $('hudPhase').textContent = 'PHASE 2 • UNET LORA TRAINING (Epoch ' + m[1] + '/' + m[2] + ')';
+      $('hudBar').style.width = pct.toFixed(1) + '%';
+      $('hudStep').textContent = 'Step: ' + Number(m[3]).toLocaleString() + '/' + Number(m[4]).toLocaleString() + ' (' + pct.toFixed(1) + '%)';
+      $('hudLoss').textContent = 'Loss: ' + m[5] + (m[6] ? ' | EMA ' + m[6] : '');
+      $('hudLr').textContent = 'LR: ' + m[7];
+      $('hudSpeed').textContent = 'Speed: ' + m[8] + ' step/s';
+      $('hudEta').textContent = 'ETA ' + m[9];
+      return;
+    }
+    m = rxSaved.exec(line);
+    if (m) {
+      state.lastTrainedPath = m[1].trim();
+      $('openTrainedBtn').style.display = '';
+    }
+  }
+
+  async function loadJobSample(url) {
+    try {
+      const res = await fetch(url + '?t=' + Date.now(), { headers: authHeaders() });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      if (state.sampleObjectUrl) URL.revokeObjectURL(state.sampleObjectUrl);
+      state.sampleObjectUrl = URL.createObjectURL(blob);
+      const img = $('hudSampleImg');
+      img.src = state.sampleObjectUrl;
+      img.classList.add('visible');
+    } catch { /* non-fatal */ }
+  }
+  $('hudSampleImg').addEventListener('click', () => {
+    if (state.sampleObjectUrl) window.open(state.sampleObjectUrl, '_blank', 'noopener');
+  });
+
+  function handleTrainDone(doneSnap) {
+    $('startTrainBtn').disabled = false;
+    $('stopTrainBtn').disabled = true;
+    const st = (doneSnap && doneSnap.status) || 'done';
+    $('hudPhase').textContent = st === 'completed' ? 'COMPLETE' : st === 'stopped' ? 'PAUSED & SAVED' : 'FINISHED (' + st + ')';
+    if (st === 'completed') $('hudBar').style.width = '100%';
+    if (doneSnap && doneSnap.result) {
+      const outPath = doneSnap.result.output_exists ? doneSnap.result.expected_output_safe_tensors : doneSnap.result.latest_checkpoint_safe_tensors;
+      if (outPath) { state.lastTrainedPath = outPath; $('openTrainedBtn').style.display = ''; }
+    }
+    setStatus('Training ' + st + ': ' + ((doneSnap && doneSnap.summary) || ''));
+  }
+
+  $('startTrainBtn').addEventListener('click', async () => {
+    const dataDir = $('trDataDir').value.trim() || $('scanDir').value.trim();
+    const workDir = $('trWorkDir').value.trim();
+    if (!dataDir || !workDir) { setStatus('Specify Dataset Directory and Work Directory.'); return; }
+    $('startTrainBtn').disabled = true;
+    $('stopTrainBtn').disabled = false;
+    $('openTrainedBtn').style.display = 'none';
+    $('hudSampleImg').classList.remove('visible');
+    $('trainHud').classList.add('visible');
+    $('hudPhase').textContent = 'STARTING LOCAL TRAINING JOB';
+    $('hudBar').style.width = '0%';
+    $('trainLog').textContent = '[Launching local training job...]\n';
+    try {
+      const job = await apiJson('/api/jobs/train-cpu', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...buildTrainPayload(),
+          dataset_directory: dataDir,
+          work_directory: workDir,
+          max_steps: Number($('trMaxSteps').value) || 0,
+          save_every_steps: Number($('trSaveEvery').value) || 250,
+          resume: $('trResume').checked ? 'auto' : 'none',
+          bucketing: $('trBucketing').checked,
+          sample_prompt: $('trSamplePrompt').value.trim(),
+          sample_steps: Number($('trSampleSteps').value) || 12
+        })
+      });
+      state.activeTrainJobId = job.job_id;
+      refreshJobs();
+      streamJobSse(job.job_id, $('trainLog'), handleTrainLine, (s) => loadJobSample(s.sample_url), handleTrainDone);
+    } catch (ex) {
+      $('startTrainBtn').disabled = false;
+      $('stopTrainBtn').disabled = true;
+      appendLog($('trainLog'), '[Error] ' + ex.message);
+    }
+  });
+  $('stopTrainBtn').addEventListener('click', () => stopJob(state.activeTrainJobId));
+  $('openTrainedBtn').addEventListener('click', () => {
+    if (!state.lastTrainedPath) return;
+    $('inspPath').value = state.lastTrainedPath;
+    switchTab('inspect');
+    $('runInspBtn').click();
+  });
+
+  // TAB 5: INSPECT & HAVEN
+  async function runInspect(writeSidecar) {
+    const p = $('inspPath').value.trim();
+    if (!p) { setStatus('Enter a .safetensors file path.'); return; }
+    try {
+      const r = await apiJson('/api/inspect', {
+        method: 'POST',
+        body: JSON.stringify({ path: p, write_sidecar: writeSidecar, trigger: $('inspTrigger').value.trim() })
+      });
+      $('inspOut').textContent = JSON.stringify(r, null, 2);
+      const stem = p.replace(/^.*[\\/]/, '').replace(/\.safetensors$/i, '');
+      $('havenLora').value = stem;
+      if (r.recommended_weight) $('havenWt').value = Number(r.recommended_weight).toFixed(2);
+      setStatus('Inspected ' + stem + ' (arch=' + (r.detected_architecture || '?') + ').');
+    } catch (ex) { $('inspOut').textContent = 'Error: ' + ex.message; }
+  }
+  $('runInspBtn').addEventListener('click', () => runInspect(false));
+  $('runSidecarBtn').addEventListener('click', () => runInspect(true));
+
+  $('runConvBtn').addEventListener('click', async () => {
+    const inp = $('inspPath').value.trim();
+    const outp = $('convOutPath').value.trim();
+    if (!inp || !outp) { setStatus('Provide both input and output .safetensors paths.'); return; }
+    try {
+      const r = await apiJson('/api/convert', {
+        method: 'POST',
+        body: JSON.stringify({ input_path: inp, output_path: outp, trigger: $('inspTrigger').value.trim(), write_sidecar: true })
+      });
+      $('inspOut').textContent = JSON.stringify(r, null, 2);
+      $('inspPath').value = outp;
+      setStatus('Converted to Haven format -> ' + outp);
+    } catch (ex) { $('inspOut').textContent = 'Convert error: ' + ex.message; }
+  });
+
+  $('probeHavenBtn').addEventListener('click', async () => {
+    const url = $('havenUrl').value.trim();
+    try {
+      const r = await apiJson('/api/haven/check', { method: 'POST', body: JSON.stringify({ url }) });
+      if (!r.is_reachable) { $('havenTel').textContent = 'OFFLINE: ' + (r.error_message || url); return; }
+      const loras = r.discovered_loras || [];
+      const compat = loras.filter((l) => l.compatible === true).length;
+      let txt = 'ONLINE: ' + r.server_url + '\nModel : ' + (r.active_model || 'N/A') + ' (' + (r.active_architecture || '?') + ')\n';
+      txt += 'LoRAs : ' + loras.length + ' discovered (' + compat + ' compatible)\n';
+      for (const l of loras) {
+        const tag = (l.base_arch || '?') + (l.compatible === false ? ' !' : '');
+        const tr = (l.triggers || []).join(', ') || 'none';
+        txt += '  ' + l.name + ' [' + tag + '] wt=' + Number(l.recommended_weight || 0.8).toFixed(2) + ' (' + tr + ')\n';
+      }
+      $('havenTel').textContent = txt;
+      setStatus('Connected to Haven Diffusion (' + loras.length + ' LoRAs live).');
+    } catch (ex) { $('havenTel').textContent = 'Probe error: ' + ex.message; }
+  });
+
+  $('havenRenderBtn').addEventListener('click', async () => {
+    const lora = $('havenLora').value.trim();
+    if (!lora) { setStatus('Enter or inspect a deployed LoRA name first.'); return; }
+    $('havenRenderBtn').disabled = true; setStatus('Rendering smoke test on Haven Diffusion...');
+    try {
+      const r = await apiJson('/api/haven/render', {
+        method: 'POST',
+        body: JSON.stringify({
+          url: $('havenUrl').value.trim(),
+          lora,
+          prompt: $('havenPrompt').value.trim() || 'cinematic portrait, high detail',
+          weight: Number($('havenWt').value) || 0.8
+        })
+      });
+      const dataUrl = 'data:image/png;base64,' + r.image_base64;
+      $('havenEmpty').style.display = 'none';
+      const img = $('havenImg'); img.src = dataUrl; img.style.display = '';
+      const dl = $('havenDlBtn'); dl.href = dataUrl; dl.download = lora + '_smoke.png'; dl.style.display = '';
+      setStatus('Smoke render complete (' + ((r.bytes || 0) / 1024).toFixed(1) + ' KB).');
+    } catch (ex) { $('havenTel').textContent = 'Render error: ' + ex.message; setStatus('Smoke render failed.'); }
+    finally { $('havenRenderBtn').disabled = false; }
+  });
+
+  // TAB 6: VIDEO LORA STUDIO
+  $('scanVidBtn').addEventListener('click', async () => {
+    const dir = $('vidSrcDir').value.trim();
+    if (!dir) { setStatus('Enter a video clips folder path.'); return; }
+    $('scanVidBtn').disabled = true; setStatus('Scanning video clips...');
+    try {
+      const r = await apiJson('/api/video/scan', { method: 'POST', body: JSON.stringify({ directory: dir }) });
+      $('vidSummary').textContent = (r.total_clips ?? 0) + ' clips (' + (r.clean_clip_count ?? 0) + ' clean, ' + (r.clips_with_captions ?? 0) + ' captioned, ' + (r.duplicate_count ?? 0) + ' dupes, ' + ((r.total_duration_seconds || 0) / 60).toFixed(1) + ' min)';
+      const tb = $('vidTableBody'); tb.textContent = '';
+      for (const c of (r.entries || []).slice(0, 250)) {
+        const tr = document.createElement('tr');
+        for (const v of [
+          c.relative_path || '', c.codec || c.format || '',
+          c.width > 0 ? (c.width + 'x' + c.height) : '—',
+          c.fps > 0 ? Number(c.fps).toFixed(1) : '—',
+          c.duration_seconds > 0 ? Number(c.duration_seconds).toFixed(1) + 's' : '—',
+          c.has_caption ? 'Yes' : 'No', String(c.flags || 'None')
+        ]) { const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); }
+        tb.appendChild(tr);
+      }
+      if (!$('vidOutDir').value) $('vidOutDir').value = dir.replace(/[\\/]+$/, '') + '/_lora_forge_video_staged';
+      setStatus('Video scan complete: ' + (r.clean_clip_count ?? 0) + ' clean clips.');
+    } catch (ex) { $('vidLog').textContent = 'Scan error: ' + ex.message; }
+    finally { $('scanVidBtn').disabled = false; }
+  });
+
+  $('vidCapBtn').addEventListener('click', async () => {
+    const dir = $('vidSrcDir').value.trim();
+    if (!dir) { setStatus('Enter a video directory first.'); return; }
+    $('vidLog').textContent = '[Starting video keyframe captioning...]\n';
+    try {
+      const job = await apiJson('/api/jobs/video-caption', {
+        method: 'POST',
+        body: JSON.stringify({ directory: dir, engine: $('vidEngine').value, trigger: $('vidTrigger').value.trim(), keyframes: 3 })
+      });
+      state.activeVidJobId = job.job_id; $('vidStopBtn').disabled = false; refreshJobs();
+      streamJobSse(job.job_id, $('vidLog'), null, null, () => { $('vidStopBtn').disabled = true; });
+    } catch (ex) { appendLog($('vidLog'), '[Error] ' + ex.message); }
+  });
+
+  $('vidStageBtn').addEventListener('click', async () => {
+    const src = $('vidSrcDir').value.trim();
+    const dst = $('vidOutDir').value.trim();
+    if (!src || !dst) { setStatus('Specify both video source and staged output directories.'); return; }
+    $('vidLog').textContent = '[Starting 16px-aligned video staging...]\n';
+    try {
+      const job = await apiJson('/api/jobs/video-prep', {
+        method: 'POST',
+        body: JSON.stringify({
+          source_directory: src, output_directory: dst, trigger: $('vidTrigger').value.trim(),
+          width: Number($('vidW').value) || 832, height: Number($('vidH').value) || 480,
+          fps: Number($('vidFps').value) || 16, frames: Number($('vidFrames').value) || 49,
+          transcode: $('vidTranscode').checked, strip_audio: $('vidStripAudio').checked
+        })
+      });
+      state.activeVidJobId = job.job_id; $('vidStopBtn').disabled = false; refreshJobs();
+      streamJobSse(job.job_id, $('vidLog'), null, null, () => { $('vidStopBtn').disabled = true; });
+    } catch (ex) { appendLog($('vidLog'), '[Error] ' + ex.message); }
+  });
+  $('vidStopBtn').addEventListener('click', () => stopJob(state.activeVidJobId));
+  $('vidToTrainBtn').addEventListener('click', () => {
+    $('trArch').value = 'wan21';
+    $('trTrigger').value = $('vidTrigger').value.trim() || 'motion_style';
+    $('trDataDir').value = $('vidOutDir').value.trim() || $('vidSrcDir').value.trim();
+    switchTab('train');
+  });
+
+  checkHealth();
+  refreshJobs();
+  setInterval(checkHealth, 15000);
+})();
+</script>
+</body>
+</html>

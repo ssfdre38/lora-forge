@@ -58,6 +58,7 @@ public static class TestRunner
             Test("LicenseMetadataAndSecurityHardening", () => TestLicenseAndSecurityHardening(tempRoot));
             Test("ApiServerRestAuthAndSseStreaming", () => TestApiServerRestAuthAndSseAsync(tempRoot).GetAwaiter().GetResult());
             Test("CheckpointSamplingAndV02Metadata", TestCheckpointSamplingAndV02Metadata);
+            Test("EmbeddedWebUiAndHeadlessEndpointsV03", () => TestEmbeddedWebUiAndHeadlessEndpointsAsync(tempRoot).GetAwaiter().GetResult());
         }
         finally
         {
@@ -1517,6 +1518,82 @@ public static class TestRunner
                 $"Missing DPMSolverMultistepScheduler or Sample preview log in {arch}");
             Assert(ps1.Contains("$SamplePrompt") && ps1.Contains("--sample-prompt"),
                 $"Missing -SamplePrompt forwarding in {arch} run_cpu.ps1");
+        }
+    }
+
+    private static async Task TestEmbeddedWebUiAndHeadlessEndpointsAsync(string root)
+    {
+        Version? ver = typeof(LoraForgeApiServer).Assembly.GetName().Version;
+        Assert(ver is not null && ver.Major == 0 && ver.Minor >= 3, $"Expected v0.3+, got {ver}");
+
+        int port = GetFreeLoopbackPort();
+        const string secret = "webui-test-token-03";
+        using var server = new LoraForgeApiServer(new LoraForgeApiServerOptions
+        {
+            Host = "127.0.0.1",
+            Port = port,
+            ApiKey = secret
+        });
+        server.Start();
+
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri(server.BaseUrl), Timeout = TimeSpan.FromSeconds(15) };
+
+            // 1. Embedded dark Web UI served publicly on GET / and /index.html with strict CSP headers
+            var uiResp = await http.GetAsync("/");
+            Assert(uiResp.StatusCode == HttpStatusCode.OK, $"Expected 200 GET /, got {uiResp.StatusCode}");
+            Assert(uiResp.Content.Headers.ContentType?.MediaType == "text/html", "Expected text/html for GET /");
+            Assert(uiResp.Headers.TryGetValues("X-Frame-Options", out var xfo) && xfo.Contains("DENY"), "Missing X-Frame-Options: DENY on Web UI");
+            Assert(uiResp.Headers.TryGetValues("Content-Security-Policy", out var csp) && csp.Any(c => c.Contains("default-src 'self'")), "Missing strict CSP on Web UI");
+            string html = await uiResp.Content.ReadAsStringAsync();
+            Assert(html.Contains("LoRA Forge") && html.Contains("Headless Web Studio") && html.Contains("AGPLv3") && html.Contains("/api/jobs/train-cpu"),
+                "Embedded Web UI HTML missing expected LoRA Forge workbench markers");
+
+            // 2. /api/health reports web_ui=true and auth_required=true
+            using (var hDoc = JsonDocument.Parse(await http.GetStringAsync("/api/health")))
+            {
+                Assert(hDoc.RootElement.GetProperty("web_ui").GetBoolean(), "Expected web_ui=true in /api/health");
+                Assert(hDoc.RootElement.GetProperty("auth_required").GetBoolean(), "Expected auth_required=true in /api/health");
+            }
+
+            // 3. Auth still strictly enforced on /api/jobs and new headless endpoints
+            var unauth = await http.GetAsync("/api/jobs");
+            Assert(unauth.StatusCode == HttpStatusCode.Unauthorized, $"Expected 401 on /api/jobs without Bearer token, got {unauth.StatusCode}");
+
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secret);
+
+            // 4. /api/haven/render validates required 'lora' field
+            var badRender = await http.PostAsync("/api/haven/render", new StringContent("{}", Encoding.UTF8, "application/json"));
+            Assert(badRender.StatusCode == HttpStatusCode.BadRequest, $"Expected 400 for missing lora on /api/haven/render, got {badRender.StatusCode}");
+
+            // 5. /api/jobs/video-prep dry-run works end-to-end and /sample returns 404 when no sample image exists
+            string vidDir = Path.Combine(root, "webui_vid_empty");
+            string vidOut = Path.Combine(root, "webui_vid_out");
+            Directory.CreateDirectory(vidDir);
+            var vidJobResp = await http.PostAsync("/api/jobs/video-prep", new StringContent(JsonSerializer.Serialize(new
+            {
+                source_directory = vidDir,
+                output_directory = vidOut,
+                dry_run = true
+            }), Encoding.UTF8, "application/json"));
+            Assert(vidJobResp.StatusCode == HttpStatusCode.Accepted, $"Expected 202 for /api/jobs/video-prep, got {vidJobResp.StatusCode}");
+            string vidJobId;
+            using (var vDoc = JsonDocument.Parse(await vidJobResp.Content.ReadAsStringAsync()))
+            {
+                vidJobId = vDoc.RootElement.GetProperty("job_id").GetString()!;
+                Assert(vDoc.RootElement.GetProperty("sample_url").GetString() == $"/api/jobs/{vidJobId}/sample", "Expected sample_url on job launch response");
+            }
+
+            string vidSse = await http.GetStringAsync($"/api/jobs/{vidJobId}/events");
+            Assert(vidSse.Contains("event: done") && vidSse.Contains("completed"), $"Expected completed SSE for video-prep, got: {vidSse}");
+
+            var sampleResp = await http.GetAsync($"/api/jobs/{vidJobId}/sample");
+            Assert(sampleResp.StatusCode == HttpStatusCode.NotFound, $"Expected 404 when no sample exists, got {sampleResp.StatusCode}");
+        }
+        finally
+        {
+            await server.StopAsync();
         }
     }
 

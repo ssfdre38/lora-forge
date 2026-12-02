@@ -763,6 +763,7 @@ public static class Program
             apiKey = Environment.GetEnvironmentVariable("LORAFORGE_API_KEY");
         }
         bool allowInsecureRemote = HasFlag(args, "--allow-insecure-remote");
+        bool openBrowser = HasFlag(args, "--open");
 
         using var server = new LoraForgeApiServer(new LoraForgeApiServerOptions
         {
@@ -783,11 +784,24 @@ public static class Program
         try
         {
             server.Start(cts.Token);
-            Console.WriteLine($"LoRA Forge HTTP REST + SSE API Server listening on {server.BaseUrl}");
+            Console.WriteLine($"LoRA Forge Web UI + HTTP REST/SSE Server listening on {server.BaseUrl}");
+            Console.WriteLine($"  Web UI : {server.BaseUrl}/");
             Console.WriteLine($"  Auth   : {(string.IsNullOrWhiteSpace(apiKey) ? "Disabled (loopback only)" : "Bearer token required")}");
-            Console.WriteLine("  Routes : GET /api/health, GET /api/license, GET /api/jobs, GET /api/jobs/{id}/events (SSE)");
-            Console.WriteLine("           POST /api/scan, /api/video/scan, /api/tags/analyze, /api/tags/apply, /api/emit, /api/inspect, /api/convert, /api/haven/check");
-            Console.WriteLine("           POST /api/jobs/prep, /api/jobs/wd14, /api/jobs/caption, /api/jobs/train-cpu, /api/jobs/{id}/stop");
+            Console.WriteLine("  Routes : GET /, /api/health, /api/license, /api/jobs, /api/jobs/{id}/events (SSE), /api/jobs/{id}/sample");
+            Console.WriteLine("           POST /api/scan, /api/video/scan, /api/tags/analyze, /api/tags/apply, /api/emit, /api/inspect, /api/convert, /api/haven/check, /api/haven/render");
+            Console.WriteLine("           POST /api/jobs/prep, /api/jobs/wd14, /api/jobs/caption, /api/jobs/train-cpu, /api/jobs/video-caption, /api/jobs/video-prep, /api/jobs/{id}/stop");
+            if (openBrowser)
+            {
+                try
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = $"{server.BaseUrl}/",
+                        UseShellExecute = true
+                    });
+                }
+                catch { /* headless environments have no browser */ }
+            }
             Console.WriteLine("Press Ctrl+C to stop.");
             try
             {
@@ -836,7 +850,7 @@ public static class Program
     private static void PrintVersion()
     {
         var asm = typeof(Program).Assembly;
-        string ver = asm.GetName().Version?.ToString(3) ?? "0.2.0";
+        string ver = asm.GetName().Version?.ToString(3) ?? "0.3.0";
         Console.WriteLine($"LoRA Forge v{ver}");
         Console.WriteLine("Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.");
         Console.WriteLine("License: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial (run --license for details)");

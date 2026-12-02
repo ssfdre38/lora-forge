@@ -16,10 +16,34 @@ LoRA Forge eliminates fragile local Python web UIs and manual folder-prep hacks 
 - **Local CPU Baseline, CUDA GPU & Multi-Chip Cloud TPU Emitters (Haven-Native Export)**: Supports **zero-GPU local CPU baseline training** (`--backend cpu` / `train-cpu` using isolated private PyTorch CPU venv, two-phase VAE/text-encoder disk pre-caching, Min-SNR-γ 5.0, noise offset, 10% CFG caption dropout, opt-in 64px aspect-ratio bucketing, step checkpointing + atomic auto-resume + graceful Stop & Save, **fixed-seed visual checkpoint sampling** `--sample-prompt` with live Tab 4 preview thumbnail, physical-core thread tuning, bf16/oneDNN autocast, and local `.safetensors` checkpoint loading), validated CUDA `sd-scripts` / `musubi-tuner` runners, and multi-chip `xmp.spawn` + `MpDeviceLoader` `bf16` `torch_xla` TPU scripts — all exporting **Haven Diffusion / `stable-diffusion.cpp`-native** `.safetensors` checkpoints with `.alpha` scalars and `.json` sidecars.
 - **Video LoRA Studio (Wan 2.1 / Wan 2.2 / LTX-2.x)**: Dedicated video clip auditor (`MP4`, `WebM`, `MOV`, `MKV`, `GIF`, `APNG`, animated `WebP` via `ffprobe` + binary fallback), 16px-aligned `ffmpeg` H.264/FPS/frame-count staging with audio stripping (`videos/` + `metadata.jsonl` + `musubi-tuner` `dataset_video.toml`), multi-keyframe WD14 consensus & VLM video auto-captioning, CUDA `musubi-tuner` + multi-chip Cloud TPU `torch_xla` emitters, and Wan/LTX SafeTensors inspection & PEFT→Haven conversion.
 - **SafeTensors Audit, PEFT→Haven Converter & Live Haven Bridge**: Reads LoRA rank, alpha, recommended weight, tensor-key architecture, triggers, and top tags; flags raw PEFT `base_model.model.*` compatibility issues and fixes them in milliseconds via streaming zero-RAM binary conversion (`lora-forge convert`); supports `.loraforge.json` project profiles, one-click Haven `.json` sidecar deployment, and live `sd-server` `/api/telemetry` probing (with arch & compatibility badges) + smoke-test rendering (`Save PNG...`).
-- **Zero-NuGet HTTP REST + SSE API Server (`lora-forge serve`)**: Built-in headless daemon exposing dataset scanning (`/api/scan`), tag hygiene (`/api/tags/analyze`, `/api/tags/apply`), emitter/converter/inspector endpoints, async background jobs (`/api/jobs/prep`, `/api/jobs/wd14`, `/api/jobs/caption`, `/api/jobs/train-cpu` with `sample_prompt`), live Server-Sent Events log streaming (`/api/jobs/{id}/events`), graceful Stop & Save (`/api/jobs/{id}/stop`), loopback-first Bearer authentication, and AGPLv3 Section 13 `/api/health` + `/api/license` notices.
-- **Portable Self-Contained Releases**: Automated GitHub Releases ship zero-dependency `win-x64` (`LoraForge.exe` WPF Workbench + `lora-forge.exe` CLI) and `linux-x64` (`lora-forge` CLI + REST daemon) bundles with SHA-256 checksums and bundled license notices.
+- **Embedded Headless Web Studio & REST/SSE Daemon (`lora-forge serve`)**: Zero-npm, dark-theme browser workbench embedded directly inside the `lora-forge` binary (`GET /` with strict CSP + `X-Frame-Options: DENY`), exposing all 6 pipeline stages on Linux GPU boxes, headless Windows servers, and Cloud TPU hosts over SSH — with live SSE log streaming (`/api/jobs/{id}/events`), live checkpoint sample preview streaming (`/api/jobs/{id}/sample`), graceful Stop & Save (`/api/jobs/{id}/stop`), Haven Diffusion live rendering (`/api/haven/render`), loopback-first Bearer authentication, and AGPLv3 Section 13 `/api/health` + `/api/license` notices.
+- **Native Installers & Portable Releases**: Automated GitHub Releases ship a **Windows Inno Setup installer** (`LoraForge-Setup-vX.Y.Z-win-x64.exe` with Start Menu shortcuts, `PATH` setup, `.loraforge.json` association & clean uninstaller), portable self-contained archives (`win-x64.zip` & `linux-x64.tar.gz` + `SHA256SUMS.txt`), and checksum-verified 1-line installers (`scripts/install.ps1` and `scripts/install.sh --systemd`).
 
-## Quick Start
+## Install
+
+### Windows (Desktop Workbench + CLI + Web UI)
+- **Installer (Recommended)**: Download `LoraForge-Setup-vX.Y.Z-win-x64.exe` from [GitHub Releases](https://github.com/ssfdre38/lora-forge/releases) — installs `LoraForge.exe` (WPF Studio), `lora-forge.exe` (CLI/Web UI), Start Menu shortcuts, and `PATH` automatically (no `.NET` SDK required).
+- **PowerShell 1-Liner**:
+  ```powershell
+  irm https://raw.githubusercontent.com/ssfdre38/lora-forge/main/scripts/install.ps1 | iex
+  ```
+- **Portable ZIP**: Download `LoraForge-vX.Y.Z-win-x64.zip` and double-click `LoraForge.exe`.
+
+### Linux / Headless GPU & Cloud TPU Servers (CLI + Browser Web UI)
+```bash
+# Install lora-forge CLI & Headless Web UI (verifies SHA-256 automatically)
+curl -fsSL https://raw.githubusercontent.com/ssfdre38/lora-forge/main/scripts/install.sh | bash
+
+# Or install AND start a persistent user systemd service on http://127.0.0.1:7865/
+curl -fsSL https://raw.githubusercontent.com/ssfdre38/lora-forge/main/scripts/install.sh | bash -s -- --systemd
+
+# Launch the Headless Web UI manually (add --open on desktop, or forward over SSH on a server)
+lora-forge serve --host 127.0.0.1 --port 7865
+# Remote server SSH tunnel:
+ssh -L 7865:127.0.0.1:7865 user@your-gpu-server   # then open http://127.0.0.1:7865/
+```
+
+## Quick Start (From Source)
 
 Everything runs directly from the repository root with `dotnet run`:
 

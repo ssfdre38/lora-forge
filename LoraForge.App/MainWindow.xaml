@@ -664,7 +664,7 @@
                 <Border Grid.Column="0" Background="#10141D" BorderBrush="#262C3A" BorderThickness="0,0,1,0">
                     <DockPanel>
                         <TextBlock DockPanel.Dock="Bottom" Margin="16,8,14,12" FontSize="10" Foreground="#64748B" TextWrapping="Wrap"
-                                   Text="v0.2.0 • © 2026 Daniel Elliott / Barrer Software&#x0a;AGPLv3 | Commercial | Resell"
+                                   Text="v0.3.0 • © 2026 Daniel Elliott / Barrer Software&#x0a;AGPLv3 | Commercial | Resell"
                                    ToolTip="Multi-licensed under GNU AGPLv3, Commercial License, and Resell License (https://github.com/ssfdre38/lora-forge). Your datasets &amp; trained LoRA weights remain 100% yours."/>
 
                         <ScrollViewer VerticalScrollBarVisibility="Auto">
