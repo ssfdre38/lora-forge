@@ -1842,7 +1842,10 @@ def compute_diffusion_loss(
               [string]$Device = "auto",
               [switch]$Bucketing,
               [int]$CacheBatchSize = 0,
-              [int]$Threads = 0
+              [int]$Threads = 0,
+              [string]$SamplePrompt = "",
+              [int]$SampleSteps = 12,
+              [int]$SampleSeed = 42
             )
             $ErrorActionPreference = "Stop"
             $VenvDir = Join-Path $env:LOCALAPPDATA "LoraForge\train-cpu-venv"
@@ -1865,6 +1868,7 @@ def compute_diffusion_loss(
             if ($Bucketing) { $argsList += @("--bucketing") }
             if ($CacheBatchSize -gt 0) { $argsList += @("--cache-batch-size", "$CacheBatchSize") }
             if ($Threads -gt 0) { $argsList += @("--threads", "$Threads") }
+            if (-not [string]::IsNullOrWhiteSpace($SamplePrompt)) { $argsList += @("--sample-prompt", $SamplePrompt, "--sample-steps", "$SampleSteps", "--sample-seed", "$SampleSeed") }
             & $Py @argsList
             """;
 
@@ -2768,6 +2772,159 @@ def compute_diffusion_loss(
                 return valid_entries, (uncond_path if uncond_path.exists() else None), False
 
 
+            def generate_checkpoint_sample(
+                model,
+                noise_scheduler,
+                model_id: str,
+                out_dir: Path,
+                stem: str,
+                prompt: str,
+                steps: int,
+                seed: int,
+                device,
+                use_amp: bool,
+                amp_dtype,
+            ) -> Path | None:
+                if not prompt or not prompt.strip():
+                    return None
+                if ARCH_KIND not in ("sd15", "sdxl", "ponyxl"):
+                    print(f"[CPU-TRAIN] Sample preview skipped (inline CPU sampler supports sd15/sdxl/ponyxl; arch={ARCH_KIND}).", flush=True)
+                    return None
+
+                sample_dir = out_dir / "samples"
+                sample_dir.mkdir(parents=True, exist_ok=True)
+                out_png = sample_dir / f"{stem}.png"
+                tmp_png = sample_dir / f"{stem}.tmp.png"
+                is_single_file = os.path.isfile(model_id) and model_id.lower().endswith(".safetensors")
+                num_steps = max(4, min(50, int(steps)))
+                was_training = model.training
+                t0 = time.perf_counter()
+
+                try:
+                    from diffusers import DPMSolverMultistepScheduler
+                    model.eval()
+                    sched = DPMSolverMultistepScheduler.from_config(noise_scheduler.config)
+                    sched.set_timesteps(num_steps, device=device)
+                    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+                    lat_h = RESOLUTION // 8
+                    lat_w = RESOLUTION // 8
+                    latents = torch.randn((1, 4, lat_h, lat_w), generator=gen, dtype=torch.float32).to(device)
+                    latents = latents * sched.init_noise_sigma
+                    guidance = 7.0
+
+                    with torch.inference_mode():
+                        if ARCH_KIND in ("sdxl", "ponyxl"):
+                            if is_single_file:
+                                from diffusers import StableDiffusionXLPipeline
+                                pipe = StableDiffusionXLPipeline.from_single_file(model_id, torch_dtype=torch.float32)
+                                del pipe.unet
+                                vae = pipe.vae
+                                tok1, tok2 = pipe.tokenizer, pipe.tokenizer_2
+                                te1 = pipe.text_encoder.eval().to(device)
+                                te2 = pipe.text_encoder_2.eval().to(device)
+                                del pipe
+                                gc.collect()
+                            else:
+                                from transformers import CLIPTextModel, CLIPTextModelWithProjection, CLIPTokenizer
+                                tok1 = CLIPTokenizer.from_pretrained(model_id, subfolder="tokenizer")
+                                tok2 = CLIPTokenizer.from_pretrained(model_id, subfolder="tokenizer_2")
+                                te1 = CLIPTextModel.from_pretrained(model_id, subfolder="text_encoder", torch_dtype=torch.float32).eval().to(device)
+                                te2 = CLIPTextModelWithProjection.from_pretrained(model_id, subfolder="text_encoder_2", torch_dtype=torch.float32).eval().to(device)
+                                vae = None
+                            pairs = ["", prompt.strip()]
+                            i1 = tok1(pairs, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids.to(device)
+                            i2 = tok2(pairs, truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids.to(device)
+                            o1 = te1(i1, output_hidden_states=True).hidden_states[CLIP_HIDDEN_INDEX]
+                            o2_full = te2(i2, output_hidden_states=True)
+                            o2 = o2_full.hidden_states[CLIP_HIDDEN_INDEX]
+                            prompt_embeds = torch.cat([o1, o2], dim=-1)
+                            pooled = o2_full[0]
+                            del te1, te2, tok1, tok2
+                            gc.collect()
+                            time_ids = torch.tensor([[RESOLUTION, RESOLUTION, 0, 0, RESOLUTION, RESOLUTION]] * 2, device=device, dtype=torch.float32)
+                            added = {"text_embeds": pooled, "time_ids": time_ids}
+                            for t in sched.timesteps:
+                                lat_in = sched.scale_model_input(torch.cat([latents] * 2, dim=0), t).to(memory_format=torch.channels_last)
+                                amp_ctx = (
+                                    torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=use_amp)
+                                    if device.type == "cpu"
+                                    else torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp)
+                                )
+                                with amp_ctx:
+                                    noise_pred = model(lat_in, t, encoder_hidden_states=prompt_embeds, added_cond_kwargs=added).sample
+                                uncond_p, text_p = noise_pred.float().chunk(2)
+                                guided = uncond_p + guidance * (text_p - uncond_p)
+                                latents = sched.step(guided, t, latents).prev_sample
+                            if vae is None:
+                                from diffusers import AutoencoderKL
+                                vae = AutoencoderKL.from_pretrained(model_id, subfolder="vae", torch_dtype=torch.float32)
+                            vae = vae.eval().to(device=device, memory_format=torch.channels_last)
+                            if device.type == "cpu" and hasattr(vae, "enable_slicing"):
+                                vae.enable_slicing()
+                            scale = getattr(vae.config, "scaling_factor", 0.13025)
+                        else:
+                            if is_single_file:
+                                from diffusers import StableDiffusionPipeline
+                                pipe = StableDiffusionPipeline.from_single_file(model_id, torch_dtype=torch.float32, safety_checker=None)
+                                del pipe.unet
+                                vae = pipe.vae
+                                tok = pipe.tokenizer
+                                te = pipe.text_encoder.eval().to(device)
+                                del pipe
+                                gc.collect()
+                            else:
+                                from transformers import CLIPTextModel, CLIPTokenizer
+                                tok = CLIPTokenizer.from_pretrained(model_id, subfolder="tokenizer")
+                                te = CLIPTextModel.from_pretrained(model_id, subfolder="text_encoder", torch_dtype=torch.float32).eval().to(device)
+                                vae = None
+                            ids = tok(["", prompt.strip()], truncation=True, padding="max_length", max_length=77, return_tensors="pt").input_ids.to(device)
+                            prompt_embeds = te(ids)[0]
+                            del te, tok
+                            gc.collect()
+                            for t in sched.timesteps:
+                                lat_in = sched.scale_model_input(torch.cat([latents] * 2, dim=0), t).to(memory_format=torch.channels_last)
+                                amp_ctx = (
+                                    torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=use_amp)
+                                    if device.type == "cpu"
+                                    else torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp)
+                                )
+                                with amp_ctx:
+                                    noise_pred = model(lat_in, t, encoder_hidden_states=prompt_embeds).sample
+                                uncond_p, text_p = noise_pred.float().chunk(2)
+                                guided = uncond_p + guidance * (text_p - uncond_p)
+                                latents = sched.step(guided, t, latents).prev_sample
+                            if vae is None:
+                                from diffusers import AutoencoderKL
+                                vae = AutoencoderKL.from_pretrained(model_id, subfolder="vae", torch_dtype=torch.float32)
+                            vae = vae.eval().to(device=device, memory_format=torch.channels_last)
+                            if device.type == "cpu" and hasattr(vae, "enable_slicing"):
+                                vae.enable_slicing()
+                            scale = getattr(vae.config, "scaling_factor", 0.18215)
+
+                        img_t = vae.decode(latents / scale).sample[0]
+                        img_np = ((img_t.float().clamp(-1.0, 1.0) + 1.0) * 127.5).permute(1, 2, 0).cpu().numpy().astype(np.uint8)
+                        Image.fromarray(img_np).save(tmp_png, format="PNG")
+                        os.replace(tmp_png, out_png)
+                        del vae, img_t, img_np, latents, prompt_embeds
+
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    gc.collect()
+                    print(f"[CPU-TRAIN] Sample preview ({num_steps} steps, seed={seed}, {time.perf_counter() - t0:.1f}s) -> {out_png}", flush=True)
+                    return out_png
+                except Exception as ex:
+                    print(f"[CPU-TRAIN] WARN: sample preview failed (training unaffected): {ex}", flush=True)
+                    try:
+                        if tmp_png.exists():
+                            tmp_png.unlink()
+                    except Exception:
+                        pass
+                    return None
+                finally:
+                    if was_training:
+                        model.train()
+
+
             def main():
                 ap = argparse.ArgumentParser()
                 ap.add_argument("--data-dir", default="./train")
@@ -2786,6 +2943,9 @@ def compute_diffusion_loss(
                 ap.add_argument("--min-snr-gamma", type=float, default=DEFAULT_MIN_SNR_GAMMA, help="Min-SNR-gamma loss weighting (5.0 recommended; 0 disables)")
                 ap.add_argument("--noise-offset", type=float, default=DEFAULT_NOISE_OFFSET, help="Latent noise offset for contrast/shadows (0.035 recommended; 0 disables)")
                 ap.add_argument("--caption-dropout", type=float, default=DEFAULT_CAPTION_DROPOUT, help="Free CFG empty-prompt dropout probability (0.10 recommended)")
+                ap.add_argument("--sample-prompt", default="", help="Optional validation prompt to render a preview PNG at each checkpoint and finish")
+                ap.add_argument("--sample-steps", type=int, default=12, help="Denoising steps for checkpoint sample previews (default 12)")
+                ap.add_argument("--sample-seed", type=int, default=42, help="Fixed seed for A/B comparable checkpoint sample previews")
                 ap.add_argument("--device", choices=["auto", "cpu", "cuda", "xpu", "mps"], default="auto", help="Compute device (auto detects GPU or runs CPU)")
                 ap.add_argument("--threads", type=int, default=0)
                 ap.add_argument("--precision", choices=["auto", "fp32", "bf16"], default="auto")
@@ -3040,6 +3200,8 @@ def compute_diffusion_loss(
                                 next_b = 0 if last_next_batch >= len(epoch_batches) else last_next_batch
                                 ckpt = save_resume_checkpoint(model, optimizer, lr_sched, out_dir, args.model, global_step, next_ep, next_b, f"step{global_step:06d}")
                                 print(f"[CPU-TRAIN] Saved step checkpoint -> {ckpt} (+ resume state)", flush=True)
+                                if args.sample_prompt:
+                                    generate_checkpoint_sample(model, noise_scheduler, args.model, out_dir, f"{PROJECT_NAME}_step{global_step:06d}", args.sample_prompt, args.sample_steps, args.sample_seed, device, use_amp, amp_dtype)
 
                             if args.max_steps > 0 and global_step >= args.max_steps:
                                 break
@@ -3052,6 +3214,8 @@ def compute_diffusion_loss(
                     if SAVE_EVERY_N_EPOCHS > 0 and (epoch + 1) % SAVE_EVERY_N_EPOCHS == 0 and (epoch + 1) < args.epochs:
                         ckpt = save_resume_checkpoint(model, optimizer, lr_sched, out_dir, args.model, global_step, epoch + 1, 0, f"e{epoch + 1:02d}")
                         print(f"[CPU-TRAIN] Saved epoch checkpoint -> {ckpt} (+ resume state)", flush=True)
+                        if args.sample_prompt:
+                            generate_checkpoint_sample(model, noise_scheduler, args.model, out_dir, f"{PROJECT_NAME}_e{epoch + 1:02d}", args.sample_prompt, args.sample_steps, args.sample_seed, device, use_amp, amp_dtype)
 
                 if interrupted:
                     if global_step > 0:
@@ -3083,6 +3247,8 @@ def compute_diffusion_loss(
                     out_dir / f"{PROJECT_NAME}_resume_state.pt",
                 )
                 print(f"[CPU-TRAIN] DONE! Saved Haven-native SafeTensors LoRA -> {final_path}", flush=True)
+                if args.sample_prompt:
+                    generate_checkpoint_sample(model, noise_scheduler, args.model, out_dir, f"{PROJECT_NAME}_final_step{global_step:06d}", args.sample_prompt, args.sample_steps, args.sample_seed, device, use_amp, amp_dtype)
 
 
             if __name__ == "__main__":

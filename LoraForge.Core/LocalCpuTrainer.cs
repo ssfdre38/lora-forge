@@ -140,7 +140,10 @@ public static class LocalCpuTrainer
         double minSnrGamma = 5.0,
         double noiseOffset = 0.035,
         double captionDropout = 0.10,
-        string device = "auto")
+        string device = "auto",
+        string? samplePrompt = null,
+        int sampleSteps = 12,
+        int sampleSeed = 42)
     {
         ArgumentNullException.ThrowIfNull(profile);
         if (string.IsNullOrWhiteSpace(datasetDirectory) || !Directory.Exists(datasetDirectory))
@@ -213,6 +216,15 @@ public static class LocalCpuTrainer
         {
             args.Add("--threads");
             args.Add(threads.ToString(CultureInfo.InvariantCulture));
+        }
+        if (!isVideo && !string.IsNullOrWhiteSpace(samplePrompt))
+        {
+            args.Add("--sample-prompt");
+            args.Add(samplePrompt.Trim());
+            args.Add("--sample-steps");
+            args.Add(Math.Clamp(sampleSteps, 4, 50).ToString(CultureInfo.InvariantCulture));
+            args.Add("--sample-seed");
+            args.Add(sampleSeed.ToString(CultureInfo.InvariantCulture));
         }
 
         log?.Report($"[CPU-TRAIN] Launching {scriptName} on local CPU (dataset: {dataDir})...");

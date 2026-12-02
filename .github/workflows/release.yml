@@ -1,0 +1,163 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release version label (e.g. v0.2.0)'
+        required: false
+        default: 'v0.2.0'
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Verify License Shield & SPDX Headers
+        run: |
+          for doc in LICENSE NOTICE COMMERCIAL_LICENSE.md RESELL_COMMERCIAL_LICENSE.md CONTRIBUTING.md SECURITY.md Directory.Build.props; do
+            test -f "$doc" || { echo "Missing mandatory compliance file: $doc"; exit 1; }
+          done
+          while IFS= read -r csfile; do
+            head -n 3 "$csfile" | grep -q "Copyright (C) 2026 Daniel Elliott / Barrer Software" || { echo "Missing Copyright header in $csfile"; exit 1; }
+            head -n 3 "$csfile" | grep -q "SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial" || { echo "Missing SPDX header in $csfile"; exit 1; }
+          done < <(git ls-files '*.cs')
+      - name: Build & Run Unit Tests
+        run: |
+          dotnet build LoraForge.csproj -c Release
+          dotnet run -c Release --no-build -- test
+
+  package-windows:
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Resolve Version Tag
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v0.2.0" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Publish Self-Contained Windows x64 Workbench + CLI
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $stage = Join-Path $env:RUNNER_TEMP "LoraForge-$tag-win-x64"
+          $appOut = Join-Path $env:RUNNER_TEMP "pub-app"
+          $cliOut = Join-Path $env:RUNNER_TEMP "pub-cli"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+
+          dotnet publish LoraForge.App/LoraForge.App.csproj -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:DebugType=none -p:DebugSymbols=false -o $appOut
+
+          dotnet publish LoraForge.Core/LoraForge.Core.csproj -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:DebugType=none -p:DebugSymbols=false -o $cliOut
+
+          Copy-Item "$appOut\LoraForge.exe" "$stage\"
+          Copy-Item "$cliOut\lora-forge.exe" "$stage\"
+          foreach ($doc in @("README.md", "LICENSE", "NOTICE", "COMMERCIAL_LICENSE.md", "RESELL_COMMERCIAL_LICENSE.md", "SECURITY.md")) {
+            Copy-Item $doc "$stage\"
+          }
+
+          Write-Host "Smoke-testing published lora-forge.exe..."
+          & "$stage\lora-forge.exe" --version
+          & "$stage\lora-forge.exe" --license
+
+          $zipPath = Join-Path $env:RUNNER_TEMP "LoraForge-$tag-win-x64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  LoraForge-$tag-win-x64.zip" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii -NoNewline
+          Write-Host "Packaged $zipPath ($hash)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-win-x64
+          path: |
+            ${{ runner.temp }}/LoraForge-*.zip
+            ${{ runner.temp }}/LoraForge-*.zip.sha256
+
+  package-linux:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Resolve Version Tag
+        id: ver
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          TAG="${TAG:-v0.2.0}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Publish Self-Contained Linux x64 CLI + REST Daemon
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          STAGE="${RUNNER_TEMP}/LoraForge-${TAG}-linux-x64"
+          mkdir -p "$STAGE"
+
+          dotnet publish LoraForge.Core/LoraForge.Core.csproj -c Release -r linux-x64 --self-contained true \
+            -p:PublishSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o "${RUNNER_TEMP}/pub-linux"
+
+          cp "${RUNNER_TEMP}/pub-linux/lora-forge" "$STAGE/"
+          chmod +x "$STAGE/lora-forge"
+          cp README.md LICENSE NOTICE COMMERCIAL_LICENSE.md RESELL_COMMERCIAL_LICENSE.md SECURITY.md "$STAGE/"
+
+          echo "Smoke-testing published linux lora-forge..."
+          "$STAGE/lora-forge" --version
+          "$STAGE/lora-forge" --license
+
+          TAR_PATH="${RUNNER_TEMP}/LoraForge-${TAG}-linux-x64.tar.gz"
+          tar -C "${RUNNER_TEMP}" -czf "$TAR_PATH" "LoraForge-${TAG}-linux-x64"
+          (cd "${RUNNER_TEMP}" && sha256sum "LoraForge-${TAG}-linux-x64.tar.gz" > "${TAR_PATH}.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          path: |
+            ${{ runner.temp }}/LoraForge-*.tar.gz
+            ${{ runner.temp }}/LoraForge-*.tar.gz.sha256
+
+  publish-release:
+    needs: [package-windows, package-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Assemble SHA256SUMS.txt & Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          cat dist/*.sha256 > dist/SHA256SUMS.txt
+          echo "" >> dist/SHA256SUMS.txt
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/LoraForge-*.zip dist/LoraForge-*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" \
+              dist/LoraForge-*.zip dist/LoraForge-*.tar.gz dist/SHA256SUMS.txt \
+              --title "LoRA Forge ${TAG}" \
+              --generate-notes
+          fi

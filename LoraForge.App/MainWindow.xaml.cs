@@ -29,6 +29,9 @@ public partial class MainWindow : Window
     private static readonly Regex SavedSafetensorsRx = new(
         @"->\s*([^\r\n]+\.safetensors)\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex SavedSamplePngRx = new(
+        @"Sample preview\b[^\r\n]*->\s*([^\r\n]+\.png)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private DatasetAuditReport? _lastReport;
     private VideoAuditReport? _lastVideoReport;
@@ -40,6 +43,7 @@ public partial class MainWindow : Window
     private EntryGridRow? _selectedRow;
     private byte[]? _lastSmokePngBytes;
     private string? _lastTrainedOutputPath;
+    private string? _lastTrainedSamplePath;
     private bool _isTrainingActive;
     private bool _restoreOnDrag;
     private bool _isLoaded;
@@ -1121,6 +1125,23 @@ public partial class MainWindow : Window
         InspectAdapter(_lastTrainedOutputPath);
     }
 
+    private void TrainSampleThumb_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(_lastTrainedSamplePath) || !File.Exists(_lastTrainedSamplePath)) return;
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = _lastTrainedSamplePath,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"Could not open preview image: {ex.Message}";
+        }
+    }
+
     private void EmitParamChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!_isLoaded) return;
@@ -1300,6 +1321,8 @@ public partial class MainWindow : Window
         int threads = int.TryParse(EmitCpuThreadsBox.Text, out int th) ? Math.Max(0, th) : 0;
         string resumeMode = EmitCpuResumeCheck.IsChecked == true ? "auto" : "none";
         bool useBucketing = EmitCpuBucketingCheck.IsChecked == true;
+        string samplePrompt = EmitCpuSamplePromptBox.Text.Trim();
+        int sampleSteps = int.TryParse(EmitCpuSampleStepsBox.Text, out int sst) ? Math.Clamp(sst, 4, 50) : 12;
 
         _activeCts?.Cancel();
         _activeCts = new CancellationTokenSource();
@@ -1307,9 +1330,12 @@ public partial class MainWindow : Window
 
         _isTrainingActive = true;
         _lastTrainedOutputPath = null;
+        _lastTrainedSamplePath = null;
         RunCpuTrainBtn.IsEnabled = false;
         CancelCpuTrainBtn.IsEnabled = true;
         OpenTrainedOutputBtn.Visibility = Visibility.Collapsed;
+        TrainSampleThumbBorder.Visibility = Visibility.Collapsed;
+        TrainSampleImage.Source = null;
         TrainHudPanel.Visibility = Visibility.Visible;
         TrainHudPhaseLbl.Text = "LOCAL CPU TRAINING • INITIALIZING";
         TrainHudEtaLbl.Text = "ETA —";
@@ -1348,7 +1374,9 @@ public partial class MainWindow : Window
                     ct,
                     saveEverySteps: saveEvery,
                     resumeMode: resumeMode,
-                    enableBucketing: useBucketing));
+                    enableBucketing: useBucketing,
+                    samplePrompt: samplePrompt,
+                    sampleSteps: sampleSteps));
 
             string bestOut = res.OutputExists
                 ? res.ExpectedOutputSafeTensors
@@ -1457,6 +1485,34 @@ public partial class MainWindow : Window
                 _lastTrainedOutputPath = fullPath;
                 InspectPathBox.Text = fullPath;
                 OpenTrainedOutputBtn.Visibility = Visibility.Visible;
+            }
+            return;
+        }
+
+        var sampleMatch = SavedSamplePngRx.Match(line);
+        if (sampleMatch.Success)
+        {
+            string rawPath = sampleMatch.Groups[1].Value.Trim().Trim('"', '\'');
+            string fullPath = Path.IsPathRooted(rawPath) ? rawPath : Path.GetFullPath(Path.Combine(workDir, rawPath));
+            if (File.Exists(fullPath))
+            {
+                try
+                {
+                    _lastTrainedSamplePath = fullPath;
+                    byte[] bytes = File.ReadAllBytes(fullPath);
+                    using var ms = new MemoryStream(bytes);
+                    var bmp = new BitmapImage();
+                    bmp.BeginInit();
+                    bmp.CacheOption = BitmapCacheOption.OnLoad;
+                    bmp.DecodePixelWidth = 160;
+                    bmp.StreamSource = ms;
+                    bmp.EndInit();
+                    bmp.Freeze();
+                    TrainSampleImage.Source = bmp;
+                    TrainSampleThumbBorder.ToolTip = $"Latest checkpoint preview ({Path.GetFileName(fullPath)}) — click to open full-size PNG";
+                    TrainSampleThumbBorder.Visibility = Visibility.Visible;
+                }
+                catch { /* non-fatal UI preview load */ }
             }
         }
     }
@@ -2179,7 +2235,7 @@ public partial class MainWindow : Window
                 c.Flags)).ToList();
 
             string ffmpegState = VideoDatasetEngine.IsFfmpegAvailable() ? "ffmpeg: OK" : "ffmpeg: missing";
-            VidSummaryLbl.Text = $"{report.TotalClips:N0} clips ({report.CleanClipCount:N0} clean, {report.ClipsWithCaptions:N0} captioned, {report.DuplicateCount:N0} dupes, {report.TotalDurationSeconds / 60.0:0.1} min total) | {(report.UsedFfprobe ? "ffprobe: OK" : "header-only")} | {ffmpegState}";
+            VidSummaryLbl.Text = $"{report.TotalClips:N0} clips ({report.CleanClipCount:N0} clean, {report.ClipsWithCaptions:N0} captioned, {report.DuplicateCount:N0} dupes, {report.TotalDurationSeconds / 60.0:F1} min total) | {(report.UsedFfprobe ? "ffprobe: OK" : "header-only")} | {ffmpegState}";
             StatusText.Text = $"Video audit complete: {report.CleanClipCount:N0} clean clips out of {report.TotalClips:N0}.";
         }
         catch (OperationCanceledException)

@@ -145,7 +145,14 @@ public static class Program
         }
 
         string src = args[0];
-        string dst = args[1];
+        string dst = (args.Length >= 2 && !args[1].StartsWith("-", StringComparison.Ordinal))
+            ? args[1]
+            : GetStringArg(args, "--out", "");
+        if (string.IsNullOrWhiteSpace(dst) || dst.StartsWith("-", StringComparison.Ordinal))
+        {
+            Console.Error.WriteLine("Missing output directory. Pass <output_dir> or --out <output_dir>.");
+            return 2;
+        }
         int res = GetIntArg(args, "--res", 512);
         var scanOpts = new DatasetScanOptions
         {
@@ -594,7 +601,7 @@ public static class Program
         }
 
         Console.WriteLine($"LoRA Forge Video Audit: {report.RootDirectory} ({(report.UsedFfprobe ? "ffprobe" : "header-only")})");
-        Console.WriteLine($"  Total Clips         : {report.TotalClips:N0} ({FormatSize(report.TotalBytes)}, {report.TotalDurationSeconds / 60.0:0.1} min)");
+        Console.WriteLine($"  Total Clips         : {report.TotalClips:N0} ({FormatSize(report.TotalBytes)}, {report.TotalDurationSeconds / 60.0:F1} min)");
         Console.WriteLine($"  Clean Candidates    : {report.CleanClipCount:N0} ({FormatSize(report.CleanBytes)})");
         Console.WriteLine($"  Duplicates / Corrupt: {report.DuplicateCount:N0} dupes | {report.CorruptCount:N0} corrupt");
         Console.WriteLine($"  Outliers            : {report.LowResCount:N0} low-res | {report.TooShortCount:N0} too-short | {report.TooLongCount:N0} too-long");
@@ -610,11 +617,20 @@ public static class Program
             return 2;
         }
 
+        string dstDir = !args[1].StartsWith("-", StringComparison.Ordinal)
+            ? args[1]
+            : GetStringArg(args, "--out", "");
+        if (string.IsNullOrWhiteSpace(dstDir) || dstDir.StartsWith("-", StringComparison.Ordinal))
+        {
+            Console.Error.WriteLine("Missing output directory. Pass <dst_dir> or --out <dst_dir>.");
+            return 2;
+        }
+
         var report = await VideoDatasetEngine.ScanAsync(args[0]).ConfigureAwait(false);
         var summary = await VideoDatasetEngine.PrepareAsync(report, new VideoPrepOptions
         {
             SourceDirectory = args[0],
-            OutputDirectory = args[1],
+            OutputDirectory = dstDir,
             TriggerWord = GetStringArg(args, "--trigger", "motion_style"),
             TargetWidth = GetIntArg(args, "--width", 832),
             TargetHeight = GetIntArg(args, "--height", 480),
@@ -725,7 +741,10 @@ public static class Program
             minSnrGamma: GetDoubleArg(args, "--min-snr-gamma", 5.0),
             noiseOffset: GetDoubleArg(args, "--noise-offset", 0.035),
             captionDropout: GetDoubleArg(args, "--caption-dropout", 0.10),
-            device: GetStringArg(args, "--device", "auto")).ConfigureAwait(false);
+            device: GetStringArg(args, "--device", "auto"),
+            samplePrompt: GetStringArg(args, "--sample-prompt", ""),
+            sampleSteps: GetIntArg(args, "--sample-steps", 12),
+            sampleSeed: GetIntArg(args, "--sample-seed", 42)).ConfigureAwait(false);
 
         string savedLabel = res.OutputExists
             ? res.ExpectedOutputSafeTensors
@@ -804,7 +823,7 @@ public static class Program
               video-caption <dir> [--engine wd14|vlm] [--keyframes 3] [--trigger word] [--threshold 0.35] [--overwrite]
               tags        <dir> [--top 25] [--prepend word] [--strip "a,b"] [--strip-noise] [--replace "old=new"] [--spaces] [--dry-run]
               emit        <out_dir> [--profile file.loraforge.json] [--name lora_v1] [--arch sd15|sdxl|ponyxl|flux1|wan21|wan22|ltx2] [--backend cuda|tpu|cpu] [--fps 16] [--frames 49] [--tpu-type v6e-4]
-              train-cpu   <work_dir> --data <dataset_dir> [--arch sd15|sdxl|ponyxl|flux1|wan21|wan22|ltx2] [--name lora_v1] [--trigger word] [--base-model id_or_path] [--max-steps 1000] [--save-every-steps 250] [--resume auto|none|path] [--device auto|cpu|cuda|xpu|mps] [--bucketing] [--min-snr-gamma 5.0] [--noise-offset 0.035] [--caption-dropout 0.10] [--cache-batch 0] [--include-dupes] [--threads 0]
+              train-cpu   <work_dir> --data <dataset_dir> [--arch sd15|sdxl|ponyxl|flux1|wan21|wan22|ltx2] [--name lora_v1] [--trigger word] [--base-model id_or_path] [--max-steps 1000] [--save-every-steps 250] [--resume auto|none|path] [--device auto|cpu|cuda|xpu|mps] [--bucketing] [--min-snr-gamma 5.0] [--noise-offset 0.035] [--caption-dropout 0.10] [--sample-prompt "concept_style, portrait"] [--sample-steps 12] [--sample-seed 42] [--cache-batch 0] [--include-dupes] [--threads 0]
               inspect     <adapter.safetensors> [--write-sidecar] [--trigger word]
               convert     <in.safetensors> <out.safetensors> [--arch sd15|sdxl|ponyxl|flux1] [--alpha 16] [--trigger word]
               haven-check [--url http://127.0.0.1:1234]
@@ -817,7 +836,7 @@ public static class Program
     private static void PrintVersion()
     {
         var asm = typeof(Program).Assembly;
-        string ver = asm.GetName().Version?.ToString(3) ?? "0.1.0";
+        string ver = asm.GetName().Version?.ToString(3) ?? "0.2.0";
         Console.WriteLine($"LoRA Forge v{ver}");
         Console.WriteLine("Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.");
         Console.WriteLine("License: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial (run --license for details)");

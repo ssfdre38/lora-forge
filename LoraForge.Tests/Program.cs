@@ -57,6 +57,7 @@ public static class TestRunner
             Test("LocalCpuBaselineEmittersAndProfileRoundTrip", () => TestLocalCpuBaselineEmitters(tempRoot));
             Test("LicenseMetadataAndSecurityHardening", () => TestLicenseAndSecurityHardening(tempRoot));
             Test("ApiServerRestAuthAndSseStreaming", () => TestApiServerRestAuthAndSseAsync(tempRoot).GetAwaiter().GetResult());
+            Test("CheckpointSamplingAndV02Metadata", TestCheckpointSamplingAndV02Metadata);
         }
         finally
         {
@@ -1494,6 +1495,28 @@ public static class TestRunner
         finally
         {
             await server.StopAsync();
+        }
+    }
+
+    private static void TestCheckpointSamplingAndV02Metadata()
+    {
+        Version? ver = typeof(TrainingConfigEmitter).Assembly.GetName().Version;
+        Assert(ver is not null && ver.Major == 0 && ver.Minor >= 2, $"Expected v0.2+, got {ver}");
+
+        foreach (BaseModelArch arch in new[] { BaseModelArch.Sd15, BaseModelArch.Sdxl, BaseModelArch.PonyXl })
+        {
+            var profile = TrainingConfigEmitter.CreateDefaultProfile(arch, ComputeTarget.LocalCpu, $"sample_{arch}", "sample_tok");
+            var plan = TrainingConfigEmitter.BuildPlan(profile);
+            string py = plan.EmittedFiles["train_lora_cpu.py"];
+            string ps1 = plan.EmittedFiles["run_cpu.ps1"];
+
+            Assert(py.Contains("def generate_checkpoint_sample("), $"Missing generate_checkpoint_sample in {arch}");
+            Assert(py.Contains("--sample-prompt") && py.Contains("--sample-steps") && py.Contains("--sample-seed"),
+                $"Missing sample CLI flags in {arch} train_lora_cpu.py");
+            Assert(py.Contains("DPMSolverMultistepScheduler") && py.Contains("Sample preview"),
+                $"Missing DPMSolverMultistepScheduler or Sample preview log in {arch}");
+            Assert(ps1.Contains("$SamplePrompt") && ps1.Contains("--sample-prompt"),
+                $"Missing -SamplePrompt forwarding in {arch} run_cpu.ps1");
         }
     }
 

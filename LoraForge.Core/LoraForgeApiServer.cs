@@ -362,7 +362,7 @@ public sealed class LoraForgeApiServer : IDisposable
 
     private object BuildHealthPayload()
     {
-        string ver = typeof(LoraForgeApiServer).Assembly.GetName().Version?.ToString(3) ?? "0.1.0";
+        string ver = typeof(LoraForgeApiServer).Assembly.GetName().Version?.ToString(3) ?? "0.2.0";
         int active = _jobs.Values.Count(j => j.Status is "queued" or "running" or "stopping");
         return new
         {
@@ -684,6 +684,9 @@ public sealed class LoraForgeApiServer : IDisposable
         double noiseOffset = GetDouble(root, "noise_offset", 0.035);
         double capDrop = GetDouble(root, "caption_dropout", 0.10);
         string device = GetStr(root, "device", "auto");
+        string samplePrompt = GetStr(root, "sample_prompt", "");
+        int sampleSteps = GetInt(root, "sample_steps", 12);
+        int sampleSeed = GetInt(root, "sample_seed", 42);
 
         return SpawnJob("train-cpu", async (log, ct) =>
         {
@@ -705,7 +708,10 @@ public sealed class LoraForgeApiServer : IDisposable
                 minSnrGamma: minSnr,
                 noiseOffset: noiseOffset,
                 captionDropout: capDrop,
-                device: device).ConfigureAwait(false);
+                device: device,
+                samplePrompt: samplePrompt,
+                sampleSteps: sampleSteps,
+                sampleSeed: sampleSeed).ConfigureAwait(false);
 
             string summary = res.StoppedGracefully
                 ? $"Stopped gracefully ({res.LatestCheckpointSafeTensors ?? "cache preserved"})"

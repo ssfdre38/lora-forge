@@ -1048,8 +1048,9 @@ public static class VideoDatasetEngine
         bool stripAudio,
         CancellationToken ct)
     {
-        // Fit inside targetW x targetH while preserving aspect ratio, ensuring even dimensions (libx264/yuv420p).
-        string vf = $"fps={targetFps},scale={targetW}:{targetH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=ceil(iw/2)*2:ceil(ih/2)*2:(ow-iw)/2:(oh-ih)/2:black";
+        // Fit inside targetW x targetH while preserving aspect ratio, then center-crop to 16px-aligned
+        // dimensions (required by Wan 2.1/2.2 16x spatial VAE and libx264/yuv420p without black letterbox bars).
+        string vf = $"fps={targetFps},scale={targetW}:{targetH}:force_original_aspect_ratio=decrease:flags=lanczos,crop=trunc(iw/16)*16:trunc(ih/16)*16";
 
         var psi = new ProcessStartInfo
         {

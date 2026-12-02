@@ -664,7 +664,7 @@
                 <Border Grid.Column="0" Background="#10141D" BorderBrush="#262C3A" BorderThickness="0,0,1,0">
                     <DockPanel>
                         <TextBlock DockPanel.Dock="Bottom" Margin="16,8,14,12" FontSize="10" Foreground="#64748B" TextWrapping="Wrap"
-                                   Text="v0.1.0 • © 2026 Daniel Elliott / Barrer Software&#x0a;AGPLv3 | Commercial | Resell"
+                                   Text="v0.2.0 • © 2026 Daniel Elliott / Barrer Software&#x0a;AGPLv3 | Commercial | Resell"
                                    ToolTip="Multi-licensed under GNU AGPLv3, Commercial License, and Resell License (https://github.com/ssfdre38/lora-forge). Your datasets &amp; trained LoRA weights remain 100% yours."/>
 
                         <ScrollViewer VerticalScrollBarVisibility="Auto">
@@ -1233,7 +1233,16 @@
                                                 </StackPanel>
                                             </UniformGrid>
                                             <CheckBox x:Name="EmitCpuResumeCheck" Content="Auto-Resume from last checkpoint (*_resume_state.pt)" IsChecked="True" Margin="0,0,0,4" ToolTip="Automatically resumes LoRA weights, AdamW state, LR schedule, and step count when restarting in the same WorkDir"/>
-                                            <CheckBox x:Name="EmitCpuBucketingCheck" Content="Aspect-Ratio Bucketing (no square center-crop; new cache keys)" IsChecked="False" Margin="0,0,0,8" ToolTip="Preserves tall/wide portrait framing using 64px-aligned aspect buckets instead of square cropping. Leave unchecked to reuse an existing square cache_cpu/ folder."/>
+                                            <CheckBox x:Name="EmitCpuBucketingCheck" Content="Aspect-Ratio Bucketing (no square center-crop; new cache keys)" IsChecked="False" Margin="0,0,0,6" ToolTip="Preserves tall/wide portrait framing using 64px-aligned aspect buckets instead of square cropping. Leave unchecked to reuse an existing square cache_cpu/ folder."/>
+                                            <TextBlock Text="Checkpoint Sample Prompt (optional — renders PNG at each save)" Foreground="#94A3B8" FontSize="10.5" Margin="0,0,0,2"/>
+                                            <Grid Margin="0,0,0,8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="52"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBox x:Name="EmitCpuSamplePromptBox" Grid.Column="0" Tag="Leave blank to disable (zero overhead)" Margin="0,0,6,0" ToolTip="Fixed-seed preview rendered at every checkpoint &amp; finish (SD 1.5 / SDXL / Pony)"/>
+                                                <TextBox x:Name="EmitCpuSampleStepsBox" Grid.Column="1" Text="12" ToolTip="Denoising steps for checkpoint sample previews (4-50)"/>
+                                            </Grid>
                                             <StackPanel Orientation="Horizontal">
                                                 <Button x:Name="RunCpuTrainBtn" Content="Run Local CPU Training" Style="{StaticResource PrimaryBtn}" Margin="0,0,8,0" Click="RunLocalCpuTrain_Click"/>
                                                 <Button x:Name="CancelCpuTrainBtn" Content="Stop &amp; Save" Style="{StaticResource SecondaryBtn}" IsEnabled="False" Click="CancelActiveOp_Click" ToolTip="Finishes the current step/batch and saves a resumable Haven .safetensors checkpoint cleanly"/>
@@ -1261,19 +1270,33 @@
                                 <!-- LIVE TRAINING PROGRESS HUD -->
                                 <Border x:Name="TrainHudPanel" DockPanel.Dock="Top" Visibility="Collapsed"
                                         Background="#0F131C" BorderBrush="#262C3A" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,10">
-                                    <StackPanel>
-                                        <DockPanel Margin="0,0,0,6">
-                                            <TextBlock x:Name="TrainHudPhaseLbl" Text="LOCAL CPU TRAINING" FontSize="11" FontWeight="Bold" Foreground="#06B6D4"/>
-                                            <TextBlock x:Name="TrainHudEtaLbl" DockPanel.Dock="Right" HorizontalAlignment="Right" Text="ETA —" FontSize="11" FontFamily="Consolas" Foreground="#10B981"/>
-                                        </DockPanel>
-                                        <ProgressBar x:Name="TrainProgressBar" Minimum="0" Maximum="100" Value="0" Height="8" Margin="0,0,0,7"/>
-                                        <WrapPanel>
-                                            <TextBlock x:Name="TrainHudStepLbl" Text="Step: —" FontSize="11" FontFamily="Consolas" Foreground="#F8FAFC" Margin="0,0,16,0"/>
-                                            <TextBlock x:Name="TrainHudLossLbl" Text="Loss / EMA: —" FontSize="11" FontFamily="Consolas" Foreground="#A78BFA" Margin="0,0,16,0"/>
-                                            <TextBlock x:Name="TrainHudLrLbl" Text="LR: —" FontSize="11" FontFamily="Consolas" Foreground="#94A3B8" Margin="0,0,16,0"/>
-                                            <TextBlock x:Name="TrainHudSpeedLbl" Text="Speed: —" FontSize="11" FontFamily="Consolas" Foreground="#06B6D4"/>
-                                        </WrapPanel>
-                                    </StackPanel>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                            <DockPanel Margin="0,0,0,6">
+                                                <TextBlock x:Name="TrainHudPhaseLbl" Text="LOCAL CPU TRAINING" FontSize="11" FontWeight="Bold" Foreground="#06B6D4"/>
+                                                <TextBlock x:Name="TrainHudEtaLbl" DockPanel.Dock="Right" HorizontalAlignment="Right" Text="ETA —" FontSize="11" FontFamily="Consolas" Foreground="#10B981"/>
+                                            </DockPanel>
+                                            <ProgressBar x:Name="TrainProgressBar" Minimum="0" Maximum="100" Value="0" Height="8" Margin="0,0,0,7"/>
+                                            <WrapPanel>
+                                                <TextBlock x:Name="TrainHudStepLbl" Text="Step: —" FontSize="11" FontFamily="Consolas" Foreground="#F8FAFC" Margin="0,0,16,0"/>
+                                                <TextBlock x:Name="TrainHudLossLbl" Text="Loss / EMA: —" FontSize="11" FontFamily="Consolas" Foreground="#A78BFA" Margin="0,0,16,0"/>
+                                                <TextBlock x:Name="TrainHudLrLbl" Text="LR: —" FontSize="11" FontFamily="Consolas" Foreground="#94A3B8" Margin="0,0,16,0"/>
+                                                <TextBlock x:Name="TrainHudSpeedLbl" Text="Speed: —" FontSize="11" FontFamily="Consolas" Foreground="#06B6D4"/>
+                                            </WrapPanel>
+                                        </StackPanel>
+
+                                        <Border x:Name="TrainSampleThumbBorder" Grid.Column="1" Visibility="Collapsed"
+                                                Width="78" Height="78" Margin="12,0,0,0" Background="#0B0D14"
+                                                BorderBrush="#8B5CF6" BorderThickness="1" CornerRadius="6" ClipToBounds="True"
+                                                Cursor="Hand" MouseLeftButtonUp="TrainSampleThumb_Click"
+                                                ToolTip="Latest checkpoint preview — click to open full-size PNG">
+                                            <Image x:Name="TrainSampleImage" Stretch="UniformToFill"/>
+                                        </Border>
+                                    </Grid>
                                 </Border>
 
                                 <TextBox x:Name="EmitPreviewBox" IsReadOnly="True" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Background="#0F131C" FontFamily="Consolas" FontSize="12" BorderThickness="0"/>
