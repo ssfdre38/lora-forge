@@ -132,7 +132,12 @@ public static class LocalCpuTrainer
         int saveEverySteps = 250,
         string resumeMode = "auto",
         int cacheBatchSize = 0,
-        bool includeDuplicates = false)
+        bool includeDuplicates = false,
+        bool enableBucketing = false,
+        double minSnrGamma = 5.0,
+        double noiseOffset = 0.035,
+        double captionDropout = 0.10,
+        string device = "auto")
     {
         ArgumentNullException.ThrowIfNull(profile);
         if (string.IsNullOrWhiteSpace(datasetDirectory) || !Directory.Exists(datasetDirectory))
@@ -167,8 +172,16 @@ public static class LocalCpuTrainer
             "--epochs", Math.Max(1, cpuProfile.Epochs).ToString(CultureInfo.InvariantCulture),
             "--save-every-steps", Math.Max(0, saveEverySteps).ToString(CultureInfo.InvariantCulture),
             "--resume", string.IsNullOrWhiteSpace(resumeMode) ? "none" : resumeMode.Trim(),
-            "--stop-file", stopFilePath
+            "--stop-file", stopFilePath,
+            "--device", string.IsNullOrWhiteSpace(device) ? "auto" : device.Trim(),
+            "--min-snr-gamma", Math.Max(0.0, minSnrGamma).ToString("G", CultureInfo.InvariantCulture),
+            "--noise-offset", Math.Max(0.0, noiseOffset).ToString("G", CultureInfo.InvariantCulture),
+            "--caption-dropout", Math.Clamp(captionDropout, 0.0, 0.9).ToString("G", CultureInfo.InvariantCulture)
         };
+        if (enableBucketing)
+        {
+            args.Add("--bucketing");
+        }
         if (!string.IsNullOrWhiteSpace(cpuProfile.BaseModelId))
         {
             args.Add("--model");

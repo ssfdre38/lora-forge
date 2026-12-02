@@ -788,7 +788,8 @@
                                                     <TextBox x:Name="EmitCpuThreadsBox" Text="0" ToolTip="0 = auto physical cores (recommended)"/>
                                                 </StackPanel>
                                             </UniformGrid>
-                                            <CheckBox x:Name="EmitCpuResumeCheck" Content="Auto-Resume from last checkpoint (*_resume_state.pt)" IsChecked="True" Margin="0,0,0,8" ToolTip="Automatically resumes LoRA weights, AdamW state, LR schedule, and step count when restarting in the same WorkDir"/>
+                                            <CheckBox x:Name="EmitCpuResumeCheck" Content="Auto-Resume from last checkpoint (*_resume_state.pt)" IsChecked="True" Margin="0,0,0,4" ToolTip="Automatically resumes LoRA weights, AdamW state, LR schedule, and step count when restarting in the same WorkDir"/>
+                                            <CheckBox x:Name="EmitCpuBucketingCheck" Content="Aspect-Ratio Bucketing (no square center-crop; new cache keys)" IsChecked="False" Margin="0,0,0,8" ToolTip="Preserves tall/wide portrait framing using 64px-aligned aspect buckets instead of square cropping. Leave unchecked to reuse an existing square cache_cpu/ folder."/>
                                             <StackPanel Orientation="Horizontal">
                                                 <Button x:Name="RunCpuTrainBtn" Content="Run Local CPU Training..." Style="{StaticResource PrimaryBtn}" Margin="0,0,8,0" Click="RunLocalCpuTrain_Click"/>
                                                 <Button x:Name="CancelCpuTrainBtn" Content="Stop &amp; Save" Style="{StaticResource SecondaryBtn}" IsEnabled="False" Click="CancelActiveOp_Click" ToolTip="Finishes the current step/batch and saves a resumable Haven .safetensors checkpoint cleanly"/>

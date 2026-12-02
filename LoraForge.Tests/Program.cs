@@ -1213,6 +1213,10 @@ public static class TestRunner
             {
                 Assert(plan.EmittedFiles[pyKey].Contains("load_index_duplicate_set") && plan.EmittedFiles[pyKey].Contains("resolve_cache_batch_size"),
                     $"LocalCpu {arch} should skip .loraforge-index.json exact dupes and auto-size Phase 1 cache batches");
+                Assert(plan.EmittedFiles[pyKey].Contains("compute_diffusion_loss") && plan.EmittedFiles[pyKey].Contains("resolve_aspect_bucket") && plan.EmittedFiles[pyKey].Contains("resolve_compute_device"),
+                    $"LocalCpu {arch} should include Min-SNR-gamma/v-pred loss, aspect bucketing, and unified device selection");
+                Assert(plan.EmittedFiles[pyKey].Contains("--caption-dropout") && plan.EmittedFiles[pyKey].Contains("--noise-offset") && plan.EmittedFiles[pyKey].Contains("ema="),
+                    $"LocalCpu {arch} should include CFG caption dropout, noise offset, and EMA loss telemetry");
             }
             if (!isVid && arch != BaseModelArch.Flux1)
             {

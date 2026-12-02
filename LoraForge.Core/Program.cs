@@ -700,7 +700,12 @@ public static class Program
             saveEverySteps: GetIntArg(args, "--save-every-steps", defaultSaveEvery),
             resumeMode: GetStringArg(args, "--resume", "auto"),
             cacheBatchSize: GetIntArg(args, "--cache-batch", 0),
-            includeDuplicates: HasFlag(args, "--include-dupes")).ConfigureAwait(false);
+            includeDuplicates: HasFlag(args, "--include-dupes"),
+            enableBucketing: HasFlag(args, "--bucketing"),
+            minSnrGamma: GetDoubleArg(args, "--min-snr-gamma", 5.0),
+            noiseOffset: GetDoubleArg(args, "--noise-offset", 0.035),
+            captionDropout: GetDoubleArg(args, "--caption-dropout", 0.10),
+            device: GetStringArg(args, "--device", "auto")).ConfigureAwait(false);
 
         string savedLabel = res.OutputExists
             ? res.ExpectedOutputSafeTensors
@@ -729,7 +734,7 @@ public static class Program
               video-caption <dir> [--engine wd14|vlm] [--keyframes 3] [--trigger word] [--threshold 0.35] [--overwrite]
               tags        <dir> [--top 25] [--prepend word] [--strip "a,b"] [--strip-noise] [--replace "old=new"] [--spaces] [--dry-run]
               emit        <out_dir> [--profile file.loraforge.json] [--name lora_v1] [--arch sd15|sdxl|ponyxl|flux1|wan21|wan22|ltx2] [--backend cuda|tpu|cpu] [--fps 16] [--frames 49] [--tpu-type v6e-4]
-              train-cpu   <work_dir> --data <dataset_dir> [--arch sd15|sdxl|ponyxl|flux1|wan21|wan22|ltx2] [--name lora_v1] [--trigger word] [--base-model id_or_path] [--max-steps 1000] [--save-every-steps 250] [--resume auto|none|path] [--cache-batch 0] [--include-dupes] [--threads 0]
+              train-cpu   <work_dir> --data <dataset_dir> [--arch sd15|sdxl|ponyxl|flux1|wan21|wan22|ltx2] [--name lora_v1] [--trigger word] [--base-model id_or_path] [--max-steps 1000] [--save-every-steps 250] [--resume auto|none|path] [--device auto|cpu|cuda|xpu|mps] [--bucketing] [--min-snr-gamma 5.0] [--noise-offset 0.035] [--caption-dropout 0.10] [--cache-batch 0] [--include-dupes] [--threads 0]
               inspect     <adapter.safetensors> [--write-sidecar] [--trigger word]
               convert     <in.safetensors> <out.safetensors> [--arch sd15|sdxl|ponyxl|flux1] [--alpha 16] [--trigger word]
               haven-check [--url http://127.0.0.1:1234]

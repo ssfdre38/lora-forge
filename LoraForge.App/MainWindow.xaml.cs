@@ -1029,6 +1029,7 @@ public partial class MainWindow : Window
         int maxSamples = int.TryParse(EmitCpuMaxSamplesBox.Text, out int msamp) ? Math.Max(0, msamp) : 0;
         int threads = int.TryParse(EmitCpuThreadsBox.Text, out int th) ? Math.Max(0, th) : 0;
         string resumeMode = EmitCpuResumeCheck.IsChecked == true ? "auto" : "none";
+        bool useBucketing = EmitCpuBucketingCheck.IsChecked == true;
 
         _activeCts?.Cancel();
         _activeCts = new CancellationTokenSource();
@@ -1036,7 +1037,7 @@ public partial class MainWindow : Window
 
         RunCpuTrainBtn.IsEnabled = false;
         CancelCpuTrainBtn.IsEnabled = true;
-        EmitPreviewBox.Text = $"[LOCAL CPU TRAINING STARTED]\nArch       : {profile.Architecture}\nDataset    : {dataDir}\nWorkDir    : {workDir}\nModel      : {profile.BaseModelId}\nSave Every : {(saveEvery > 0 ? $"{saveEvery} steps" : "epochs only")} | Auto-Resume: {resumeMode}\n\n";
+        EmitPreviewBox.Text = $"[LOCAL CPU TRAINING STARTED]\nArch       : {profile.Architecture}\nDataset    : {dataDir}\nWorkDir    : {workDir}\nModel      : {profile.BaseModelId}\nSave Every : {(saveEvery > 0 ? $"{saveEvery} steps" : "epochs only")} | Auto-Resume: {resumeMode} | Bucketing: {(useBucketing ? "ON" : "Square")}\n\n";
         StatusText.Text = $"Running local CPU LoRA training ({profile.ProjectName})...";
 
         var log = new Progress<string>(line =>
@@ -1062,7 +1063,8 @@ public partial class MainWindow : Window
                     log,
                     ct,
                     saveEverySteps: saveEvery,
-                    resumeMode: resumeMode));
+                    resumeMode: resumeMode,
+                    enableBucketing: useBucketing));
 
             string bestOut = res.OutputExists
                 ? res.ExpectedOutputSafeTensors
