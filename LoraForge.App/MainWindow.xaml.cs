@@ -3,10 +3,14 @@
 
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using LoraForge.Core;
 using Microsoft.Win32;
@@ -16,6 +20,15 @@ namespace LoraForge.App;
 public partial class MainWindow : Window
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly Regex CacheProgressRx = new(
+        @"Cached\s+(\d+)/(\d+)\s+\(([\d.]+)%\s*\|\s*([^|]+?)\s*\|\s*ETA\s+([^)]+)\)",
+        RegexOptions.Compiled);
+    private static readonly Regex TrainStepRx = new(
+        @"epoch=(\d+)/(\d+)\s+step=(\d+)/(\d+)\s+loss=([0-9.eE+-]+)(?:\s+ema=([0-9.eE+-]+))?\s+lr=([0-9.eE+-]+)\s+speed=([0-9.]+)\s+step/s\s+eta=([^\s]+)",
+        RegexOptions.Compiled);
+    private static readonly Regex SavedSafetensorsRx = new(
+        @"->\s*([^\r\n]+\.safetensors)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private DatasetAuditReport? _lastReport;
     private VideoAuditReport? _lastVideoReport;
@@ -25,8 +38,69 @@ public partial class MainWindow : Window
     private List<EntryGridRow> _allGridRows = new();
     private CancellationTokenSource? _activeCts;
     private EntryGridRow? _selectedRow;
+    private byte[]? _lastSmokePngBytes;
+    private string? _lastTrainedOutputPath;
+    private bool _isTrainingActive;
+    private bool _restoreOnDrag;
     private bool _isLoaded;
     private bool _syncingTrigger;
+
+    // Win32 interop for proper maximized work-area clamping (never covers the Windows taskbar)
+    private const int WM_GETMINMAXINFO = 0x0024;
+    private const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
+    private const uint ABM_GETSTATE = 0x00000004;
+    private const uint ABM_GETTASKBARPOS = 0x00000005;
+    private const int ABS_AUTOHIDE = 0x0000001;
+    private const uint ABE_LEFT = 0;
+    private const uint ABE_TOP = 1;
+    private const uint ABE_RIGHT = 2;
+    private const uint ABE_BOTTOM = 3;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X; public int Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MINMAXINFO
+    {
+        public POINT ptReserved;
+        public POINT ptMaxSize;
+        public POINT ptMaxPosition;
+        public POINT ptMinTrackSize;
+        public POINT ptMaxTrackSize;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct APPBARDATA
+    {
+        public int cbSize;
+        public IntPtr hWnd;
+        public uint uCallbackMessage;
+        public uint uEdge;
+        public RECT rc;
+        public IntPtr lParam;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    [DllImport("shell32.dll")]
+    private static extern IntPtr SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
 
     public sealed record EntryGridRow(
         string FullPath,
@@ -41,26 +115,148 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        SourceInitialized += MainWindow_SourceInitialized;
         AutoCaptioner.DefaultImagePreprocessor = WicPerceptualHasher.PrepareVisionJpeg;
         CapPromptBox.Text = AutoCaptioner.GetPresetPrompt(CaptionStyle.BooruTags);
         _isLoaded = true;
+        UpdateBackendPanels();
         RefreshEmitPreview();
         Loaded += (_, _) => _ = AutoDetectCaptionModelsAsync(silent: true);
     }
 
+    private void MainWindow_SourceInitialized(object? sender, EventArgs e)
+    {
+        var handle = new WindowInteropHelper(this).Handle;
+        HwndSource.FromHwnd(handle)?.AddHook(WndProc);
+    }
+
+    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WM_GETMINMAXINFO)
+        {
+            ApplyWorkAreaMaxBounds(hwnd, lParam);
+            handled = true;
+        }
+        return IntPtr.Zero;
+    }
+
+    private void ApplyWorkAreaMaxBounds(IntPtr hwnd, IntPtr lParam)
+    {
+        MINMAXINFO mmi = Marshal.PtrToStructure<MINMAXINFO>(lParam);
+        IntPtr monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (monitor != IntPtr.Zero)
+        {
+            MONITORINFO mi = new() { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            if (GetMonitorInfo(monitor, ref mi))
+            {
+                RECT work = mi.rcWork;
+                RECT mon = mi.rcMonitor;
+
+                // Preserve auto-hide taskbar reveal edge if work area equals full monitor
+                if (work.Left == mon.Left && work.Top == mon.Top && work.Right == mon.Right && work.Bottom == mon.Bottom)
+                {
+                    APPBARDATA abd = new() { cbSize = Marshal.SizeOf<APPBARDATA>() };
+                    if (((int)SHAppBarMessage(ABM_GETSTATE, ref abd) & ABS_AUTOHIDE) != 0 &&
+                        SHAppBarMessage(ABM_GETTASKBARPOS, ref abd) != IntPtr.Zero)
+                    {
+                        switch (abd.uEdge)
+                        {
+                            case ABE_LEFT: work.Left += 2; break;
+                            case ABE_TOP: work.Top += 2; break;
+                            case ABE_RIGHT: work.Right -= 2; break;
+                            case ABE_BOTTOM: work.Bottom -= 2; break;
+                        }
+                    }
+                }
+
+                mmi.ptMaxPosition.X = work.Left - mon.Left;
+                mmi.ptMaxPosition.Y = work.Top - mon.Top;
+                mmi.ptMaxSize.X = work.Right - work.Left;
+                mmi.ptMaxSize.Y = work.Bottom - work.Top;
+            }
+        }
+
+        DpiScale dpi = VisualTreeHelper.GetDpi(this);
+        mmi.ptMinTrackSize.X = Math.Max(mmi.ptMinTrackSize.X, (int)Math.Ceiling(MinWidth * dpi.DpiScaleX));
+        mmi.ptMinTrackSize.Y = Math.Max(mmi.ptMinTrackSize.Y, (int)Math.Ceiling(MinHeight * dpi.DpiScaleY));
+        Marshal.StructureToPtr(mmi, lParam, true);
+    }
+
     private void Window_StateChanged(object? sender, EventArgs e)
     {
-        RootFrameBorder.Margin = WindowState == WindowState.Maximized ? new Thickness(7) : new Thickness(0);
+        bool isMax = WindowState == WindowState.Maximized;
+        RootFrameBorder.Margin = new Thickness(0);
+        RootFrameBorder.CornerRadius = isMax ? new CornerRadius(0) : new CornerRadius(8);
+        RootFrameBorder.BorderThickness = isMax ? new Thickness(0) : new Thickness(1);
+        MaxBtnIcon.Visibility = isMax ? Visibility.Collapsed : Visibility.Visible;
+        RestoreBtnIcon.Visibility = isMax ? Visibility.Visible : Visibility.Collapsed;
+        MaximizeBtn.ToolTip = isMax ? "Restore" : "Maximize";
     }
 
     private void TitleBar_MouseDown(object sender, MouseButtonEventArgs e)
     {
         if (e.ClickCount == 2)
         {
+            _restoreOnDrag = false;
             Maximize_Click(sender, e);
             return;
         }
-        if (e.LeftButton == MouseButtonState.Pressed) DragMove();
+        if (e.LeftButton == MouseButtonState.Pressed)
+        {
+            if (WindowState == WindowState.Maximized)
+            {
+                _restoreOnDrag = true;
+            }
+            else
+            {
+                DragMove();
+            }
+        }
+    }
+
+    private void TitleBar_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (_restoreOnDrag && e.LeftButton == MouseButtonState.Pressed && WindowState == WindowState.Maximized)
+        {
+            _restoreOnDrag = false;
+            Point pos = e.GetPosition(this);
+            double ratioX = ActualWidth > 0 ? pos.X / ActualWidth : 0.5;
+            Point screenPos = PointToScreen(pos);
+            DpiScale dpi = VisualTreeHelper.GetDpi(this);
+
+            WindowState = WindowState.Normal;
+            Left = (screenPos.X / dpi.DpiScaleX) - (RestoreBounds.Width * ratioX);
+            Top = (screenPos.Y / dpi.DpiScaleY) - Math.Min(pos.Y, 20);
+            try { DragMove(); } catch { /* ignore if button released mid-restore */ }
+        }
+        else if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            _restoreOnDrag = false;
+        }
+    }
+
+    private void SetGlobalProgress(bool visible, bool indeterminate = false, double percent = 0)
+    {
+        GlobalProgressBar.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        GlobalProgressBar.IsIndeterminate = indeterminate;
+        if (!indeterminate)
+        {
+            GlobalProgressBar.Value = Math.Clamp(percent, 0, 100);
+        }
+    }
+
+    private static void AppendBoundedLog(TextBox box, string line, int maxChars = 160_000)
+    {
+        if (box.Text.Length > maxChars)
+        {
+            int cut = box.Text.IndexOf('\n', box.Text.Length - (maxChars * 3 / 4));
+            if (cut > 0)
+            {
+                box.Text = "[... earlier log lines trimmed for UI responsiveness ...]\n" + box.Text[(cut + 1)..];
+            }
+        }
+        box.AppendText(line + "\n");
+        box.ScrollToEnd();
     }
 
     private void Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
@@ -158,6 +354,7 @@ public partial class MainWindow : Window
 
         ScanBtn.IsEnabled = false;
         ScanCancelBtn.IsEnabled = true;
+        SetGlobalProgress(true, indeterminate: true);
         StatusText.Text = $"Scanning {rootDir}...";
 
         int targetRes = int.TryParse((ScanTargetResBox.SelectedItem as ComboBoxItem)?.Content?.ToString(), out int r) ? r : 512;
@@ -202,6 +399,7 @@ public partial class MainWindow : Window
         {
             ScanBtn.IsEnabled = true;
             ScanCancelBtn.IsEnabled = false;
+            SetGlobalProgress(false);
         }
     }
 
@@ -263,6 +461,10 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(TagDirBox.Text))
         {
             TagDirBox.Text = report.RootDirectory;
+        }
+        if (string.IsNullOrWhiteSpace(EmitCpuDataDirBox.Text))
+        {
+            EmitCpuDataDirBox.Text = report.RootDirectory;
         }
         RefreshEmitPreview();
     }
@@ -511,6 +713,7 @@ public partial class MainWindow : Window
         RunAutoCaptionBtn.IsEnabled = false;
         TestCaptionBtn.IsEnabled = false;
         CapCancelBtn.IsEnabled = true;
+        SetGlobalProgress(true, indeterminate: true);
 
         var opts = BuildAutoCaptionOptions(targetDir);
         var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -556,6 +759,7 @@ public partial class MainWindow : Window
                 rateSuffix = $" ({rate:F1} img/s, ETA ~{TimeSpan.FromSeconds(remSec):hh\\:mm\\:ss})";
             }
 
+            SetGlobalProgress(true, indeterminate: false, percent: (double)p.Done * 100.0 / Math.Max(1, p.Total));
             StatusText.Text = $"Auto-captioning {p.Done:N0} / {p.Total:N0}{rateSuffix}: {p.File}";
             if (!isSkip && (loggedLive < 60 || p.Done % 100 == 0 || p.Done == p.Total))
             {
@@ -627,6 +831,7 @@ public partial class MainWindow : Window
             RunAutoCaptionBtn.IsEnabled = true;
             TestCaptionBtn.IsEnabled = true;
             CapCancelBtn.IsEnabled = false;
+            SetGlobalProgress(false);
         }
     }
 
@@ -879,11 +1084,48 @@ public partial class MainWindow : Window
         RefreshEmitPreview();
     }
 
+    private void UpdateBackendPanels()
+    {
+        ComputeTarget backend = GetSelectedBackend();
+        EmitGcpPanel.Visibility = backend == ComputeTarget.CloudTpuXla ? Visibility.Visible : Visibility.Collapsed;
+        EmitCpuRunPanel.Visibility = backend == ComputeTarget.LocalCpu ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void BrowseCpuDataDir_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "Select Captioned Dataset Folder for Local CPU Training" };
+        if (dlg.ShowDialog() == true)
+        {
+            EmitCpuDataDirBox.Text = dlg.FolderName;
+        }
+    }
+
+    private void BrowseCpuWorkDir_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "Select Work / Checkpoints Folder for Local CPU Training" };
+        if (dlg.ShowDialog() == true)
+        {
+            EmitCpuWorkDirBox.Text = dlg.FolderName;
+        }
+    }
+
+    private void OpenTrainedOutput_Click(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(_lastTrainedOutputPath) || !File.Exists(_lastTrainedOutputPath))
+        {
+            StatusText.Text = "Trained output file not found on disk yet.";
+            return;
+        }
+        InspectPathBox.Text = _lastTrainedOutputPath;
+        NavInspect.IsChecked = true;
+        InspectAdapter(_lastTrainedOutputPath);
+    }
+
     private void EmitParamChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!_isLoaded) return;
         ComputeTarget backend = GetSelectedBackend();
-        EmitCpuRunPanel.Visibility = backend == ComputeTarget.LocalCpu ? Visibility.Visible : Visibility.Collapsed;
+        UpdateBackendPanels();
         if (ReferenceEquals(sender, EmitBackendBox))
         {
             var defaults = TrainingConfigEmitter.CreateDefaultProfile(GetSelectedArch(), backend);
@@ -970,7 +1212,20 @@ public partial class MainWindow : Window
         TrainingPlan plan = TrainingConfigEmitter.BuildPlan(profile);
         _lastEmittedFiles = plan.EmittedFiles;
         string memUnit = backend == ComputeTarget.LocalCpu ? "GB Sys RAM" : "GB VRAM/HBM";
-        EmitScheduleLbl.Text = $"Schedule: {plan.TotalSteps:N0} steps ({plan.StepsPerEpoch:N0}/epoch) | Eff. Batch {plan.EffectiveBatchSize} | Est. ~{plan.EstimatedVramGb:0.0} {memUnit}";
+        if (backend == ComputeTarget.LocalCpu)
+        {
+            int maxSteps = int.TryParse(EmitCpuMaxStepsBox.Text, out int ms) ? Math.Max(0, ms) : 0;
+            int saveEvery = int.TryParse(EmitCpuSaveEveryBox.Text, out int se) ? Math.Max(0, se) : 0;
+            string stepSummary = maxSteps > 0
+                ? $"{maxSteps:N0} steps (capped from {plan.TotalSteps:N0})"
+                : $"{plan.TotalSteps:N0} steps ({plan.StepsPerEpoch:N0}/epoch)";
+            string saveNote = saveEvery > 0 ? $" | Save every {saveEvery:N0}" : "";
+            EmitScheduleLbl.Text = $"Schedule: {stepSummary}{saveNote} | Eff. Batch {plan.EffectiveBatchSize} | Est. ~{plan.EstimatedVramGb:0.0} {memUnit}";
+        }
+        else
+        {
+            EmitScheduleLbl.Text = $"Schedule: {plan.TotalSteps:N0} steps ({plan.StepsPerEpoch:N0}/epoch) | Eff. Batch {plan.EffectiveBatchSize} | Est. ~{plan.EstimatedVramGb:0.0} {memUnit}";
+        }
 
         string? prevSelection = EmitPreviewFileSelect.SelectedItem?.ToString();
         EmitPreviewFileSelect.ItemsSource = plan.EmittedFiles.Keys.ToList();
@@ -982,7 +1237,10 @@ public partial class MainWindow : Window
         {
             EmitPreviewFileSelect.SelectedIndex = 0;
         }
-        ShowSelectedEmittedFile();
+        if (!_isTrainingActive)
+        {
+            ShowSelectedEmittedFile();
+        }
         return plan;
     }
 
@@ -990,6 +1248,7 @@ public partial class MainWindow : Window
 
     private void ShowSelectedEmittedFile()
     {
+        if (_isTrainingActive) return;
         if (EmitPreviewFileSelect.SelectedItem is string key && _lastEmittedFiles.TryGetValue(key, out string? content))
         {
             EmitPreviewBox.Text = content;
@@ -1010,9 +1269,11 @@ public partial class MainWindow : Window
     {
         BaseModelArch arch = GetSelectedArch();
         bool isVideo = TrainingConfigEmitter.IsVideoArchitecture(arch);
-        string dataDir = isVideo
-            ? (!string.IsNullOrWhiteSpace(VidOutDirBox.Text) && Directory.Exists(VidOutDirBox.Text.Trim()) ? VidOutDirBox.Text.Trim() : VidSrcDirBox.Text.Trim())
-            : (!string.IsNullOrWhiteSpace(PrepOutDirBox.Text) && Directory.Exists(PrepOutDirBox.Text.Trim()) ? PrepOutDirBox.Text.Trim() : ScanDirBox.Text.Trim());
+        string dataDir = !string.IsNullOrWhiteSpace(EmitCpuDataDirBox.Text) && Directory.Exists(EmitCpuDataDirBox.Text.Trim())
+            ? EmitCpuDataDirBox.Text.Trim()
+            : isVideo
+                ? (!string.IsNullOrWhiteSpace(VidOutDirBox.Text) && Directory.Exists(VidOutDirBox.Text.Trim()) ? VidOutDirBox.Text.Trim() : VidSrcDirBox.Text.Trim())
+                : (!string.IsNullOrWhiteSpace(PrepOutDirBox.Text) && Directory.Exists(PrepOutDirBox.Text.Trim()) ? PrepOutDirBox.Text.Trim() : ScanDirBox.Text.Trim());
 
         if (string.IsNullOrWhiteSpace(dataDir) || !Directory.Exists(dataDir))
         {
@@ -1020,10 +1281,16 @@ public partial class MainWindow : Window
             if (dataDlg.ShowDialog() != true) return;
             dataDir = dataDlg.FolderName;
         }
+        EmitCpuDataDirBox.Text = dataDir;
 
-        var workDlg = new OpenFolderDialog { Title = "Select Work / Output Folder for Local CPU Training Run" };
-        if (workDlg.ShowDialog() != true) return;
-        string workDir = workDlg.FolderName;
+        string workDir = EmitCpuWorkDirBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(workDir))
+        {
+            var workDlg = new OpenFolderDialog { Title = "Select Work / Output Folder for Local CPU Training Run" };
+            if (workDlg.ShowDialog() != true) return;
+            workDir = workDlg.FolderName;
+            EmitCpuWorkDirBox.Text = workDir;
+        }
 
         var profile = BuildProjectSnapshot().Training with { Backend = ComputeTarget.LocalCpu };
         int maxSteps = int.TryParse(EmitCpuMaxStepsBox.Text, out int ms) ? Math.Max(0, ms) : 0;
@@ -1038,15 +1305,29 @@ public partial class MainWindow : Window
         _activeCts = new CancellationTokenSource();
         var ct = _activeCts.Token;
 
+        _isTrainingActive = true;
+        _lastTrainedOutputPath = null;
         RunCpuTrainBtn.IsEnabled = false;
         CancelCpuTrainBtn.IsEnabled = true;
+        OpenTrainedOutputBtn.Visibility = Visibility.Collapsed;
+        TrainHudPanel.Visibility = Visibility.Visible;
+        TrainHudPhaseLbl.Text = "LOCAL CPU TRAINING • INITIALIZING";
+        TrainHudEtaLbl.Text = "ETA —";
+        TrainHudStepLbl.Text = "Step: —";
+        TrainHudLossLbl.Text = "Loss / EMA: —";
+        TrainHudLrLbl.Text = "LR: —";
+        TrainHudSpeedLbl.Text = "Speed: —";
+        TrainProgressBar.IsIndeterminate = true;
+        TrainProgressBar.Value = 0;
+        SetGlobalProgress(true, indeterminate: true);
+
         EmitPreviewBox.Text = $"[LOCAL CPU TRAINING STARTED]\nArch       : {profile.Architecture}\nDataset    : {dataDir}\nWorkDir    : {workDir}\nModel      : {profile.BaseModelId}\nSave Every : {(saveEvery > 0 ? $"{saveEvery} steps" : "epochs only")} | Auto-Resume: {resumeMode} | Bucketing: {(useBucketing ? "ON" : "Square")}\n\n";
         StatusText.Text = $"Running local CPU LoRA training ({profile.ProjectName})...";
 
         var log = new Progress<string>(line =>
         {
-            EmitPreviewBox.AppendText(line + "\n");
-            EmitPreviewBox.ScrollToEnd();
+            AppendBoundedLog(EmitPreviewBox, line);
+            UpdateTrainingHudFromLine(line, workDir);
             if (line.StartsWith("[CPU-", StringComparison.Ordinal))
             {
                 StatusText.Text = line;
@@ -1073,7 +1354,33 @@ public partial class MainWindow : Window
                 ? res.ExpectedOutputSafeTensors
                 : (!string.IsNullOrEmpty(res.LatestCheckpointSafeTensors) ? res.LatestCheckpointSafeTensors : "(not written)");
             string stateLabel = res.StoppedGracefully ? "STOPPED GRACEFULLY" : "FINISHED";
-            EmitPreviewBox.AppendText($"\n[LOCAL CPU TRAINING {stateLabel}] exit={res.ExitCode} | elapsed={res.Elapsed:hh\\:mm\\:ss} | output={bestOut}\n");
+            AppendBoundedLog(EmitPreviewBox, $"\n[LOCAL CPU TRAINING {stateLabel}] exit={res.ExitCode} | elapsed={res.Elapsed:hh\\:mm\\:ss} | output={bestOut}");
+
+            TrainProgressBar.IsIndeterminate = false;
+            if (res.OutputExists || (!string.IsNullOrEmpty(res.LatestCheckpointSafeTensors) && File.Exists(res.LatestCheckpointSafeTensors)))
+            {
+                _lastTrainedOutputPath = res.OutputExists ? res.ExpectedOutputSafeTensors : res.LatestCheckpointSafeTensors;
+                InspectPathBox.Text = _lastTrainedOutputPath;
+                OpenTrainedOutputBtn.Visibility = Visibility.Visible;
+            }
+
+            if (res.StoppedGracefully)
+            {
+                TrainHudPhaseLbl.Text = $"PAUSED & SAVED ({res.Elapsed:hh\\:mm\\:ss})";
+                TrainHudEtaLbl.Text = "Resumable";
+            }
+            else if (res.ExitCode == 0)
+            {
+                TrainProgressBar.Value = 100;
+                TrainHudPhaseLbl.Text = $"COMPLETE ({res.Elapsed:hh\\:mm\\:ss})";
+                TrainHudEtaLbl.Text = "Done";
+            }
+            else
+            {
+                TrainHudPhaseLbl.Text = $"EXITED WITH CODE {res.ExitCode}";
+                TrainHudEtaLbl.Text = "Check log";
+            }
+
             StatusText.Text = res.StoppedGracefully
                 ? $"Local CPU training paused cleanly. Saved: {bestOut}"
                 : (res.ExitCode == 0 && (res.OutputExists || !string.IsNullOrEmpty(res.LatestCheckpointSafeTensors))
@@ -1082,18 +1389,75 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
-            EmitPreviewBox.AppendText("\n[Local CPU training cancelled by user]\n");
+            AppendBoundedLog(EmitPreviewBox, "\n[Local CPU training cancelled by user]");
+            TrainProgressBar.IsIndeterminate = false;
+            TrainHudPhaseLbl.Text = "CANCELLED";
             StatusText.Text = "Local CPU training cancelled.";
         }
         catch (Exception ex)
         {
-            EmitPreviewBox.AppendText($"\n[Local CPU training error] {ex.Message}\n");
+            AppendBoundedLog(EmitPreviewBox, $"\n[Local CPU training error] {ex.Message}");
+            TrainProgressBar.IsIndeterminate = false;
+            TrainHudPhaseLbl.Text = "ERROR";
             StatusText.Text = $"Local CPU training error: {ex.Message}";
         }
         finally
         {
+            _isTrainingActive = false;
             RunCpuTrainBtn.IsEnabled = true;
             CancelCpuTrainBtn.IsEnabled = false;
+            SetGlobalProgress(false);
+        }
+    }
+
+    private void UpdateTrainingHudFromLine(string line, string workDir)
+    {
+        var cacheMatch = CacheProgressRx.Match(line);
+        if (cacheMatch.Success)
+        {
+            double pct = double.TryParse(cacheMatch.Groups[3].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double p) ? p : 0;
+            TrainHudPhaseLbl.Text = "PHASE 1 • CACHING VAE LATENTS & TEXT EMBEDDINGS";
+            TrainProgressBar.IsIndeterminate = false;
+            TrainProgressBar.Value = Math.Clamp(pct, 0, 100);
+            TrainHudStepLbl.Text = $"Cached: {cacheMatch.Groups[1].Value}/{cacheMatch.Groups[2].Value} ({pct:0.0}%)";
+            TrainHudLossLbl.Text = "Loss / EMA: —";
+            TrainHudLrLbl.Text = "LR: —";
+            TrainHudSpeedLbl.Text = $"Speed: {cacheMatch.Groups[4].Value.Trim()}";
+            TrainHudEtaLbl.Text = $"ETA {cacheMatch.Groups[5].Value.Trim()}";
+            SetGlobalProgress(true, indeterminate: false, percent: pct);
+            return;
+        }
+
+        var stepMatch = TrainStepRx.Match(line);
+        if (stepMatch.Success)
+        {
+            int step = int.TryParse(stepMatch.Groups[3].Value, out int s) ? s : 0;
+            int total = int.TryParse(stepMatch.Groups[4].Value, out int t) ? Math.Max(1, t) : 1;
+            double pct = Math.Clamp(step * 100.0 / total, 0, 100);
+            TrainHudPhaseLbl.Text = $"PHASE 2 • UNET LORA TRAINING (Epoch {stepMatch.Groups[1].Value}/{stepMatch.Groups[2].Value})";
+            TrainProgressBar.IsIndeterminate = false;
+            TrainProgressBar.Value = pct;
+            TrainHudStepLbl.Text = $"Step: {step:N0}/{total:N0} ({pct:0.0}%)";
+            string emaPart = stepMatch.Groups[6].Success ? $" | EMA {stepMatch.Groups[6].Value}" : "";
+            TrainHudLossLbl.Text = $"Loss: {stepMatch.Groups[5].Value}{emaPart}";
+            TrainHudLrLbl.Text = $"LR: {stepMatch.Groups[7].Value}";
+            TrainHudSpeedLbl.Text = $"Speed: {stepMatch.Groups[8].Value} step/s";
+            TrainHudEtaLbl.Text = $"ETA {stepMatch.Groups[9].Value}";
+            SetGlobalProgress(true, indeterminate: false, percent: pct);
+            return;
+        }
+
+        var savedMatch = SavedSafetensorsRx.Match(line);
+        if (savedMatch.Success)
+        {
+            string rawPath = savedMatch.Groups[1].Value.Trim().Trim('"', '\'');
+            string fullPath = Path.IsPathRooted(rawPath) ? rawPath : Path.GetFullPath(Path.Combine(workDir, rawPath));
+            if (File.Exists(fullPath))
+            {
+                _lastTrainedOutputPath = fullPath;
+                InspectPathBox.Text = fullPath;
+                OpenTrainedOutputBtn.Visibility = Visibility.Visible;
+            }
         }
     }
 
@@ -1457,7 +1821,7 @@ public partial class MainWindow : Window
                 ComputeTarget.LocalCpu => 2,
                 _ => 0
             };
-            EmitCpuRunPanel.Visibility = proj.Training.Backend == ComputeTarget.LocalCpu ? Visibility.Visible : Visibility.Collapsed;
+            UpdateBackendPanels();
             EmitBaseModelBox.Text = proj.Training.BaseModelId;
             EmitImagesBox.Text = proj.Training.ImageCount.ToString();
             EmitRepeatsBox.Text = proj.Training.Repeats.ToString();
@@ -1623,6 +1987,15 @@ public partial class MainWindow : Window
             sb.AppendLine($"LoRAs : {snap.DiscoveredLoras.Count:N0} discovered{compatSummary}");
 
             string? inspectedStem = _lastInspection is not null ? Path.GetFileNameWithoutExtension(_lastInspection.FilePath) : null;
+            if (inspectedStem is not null)
+            {
+                var matched = snap.DiscoveredLoras.FirstOrDefault(l => l.Name.Contains(inspectedStem, StringComparison.OrdinalIgnoreCase));
+                if (matched is not null)
+                {
+                    string mArch = $"{matched.BaseArch ?? "?"}{(matched.Compatible == false ? " !" : "")}";
+                    sb.AppendLine($"Match : {matched.Name} [{mArch}] wt={matched.RecommendedWeight:0.00}");
+                }
+            }
             foreach (var l in snap.DiscoveredLoras)
             {
                 bool match = inspectedStem is not null && l.Name.Contains(inspectedStem, StringComparison.OrdinalIgnoreCase);
@@ -1648,6 +2021,8 @@ public partial class MainWindow : Window
         }
 
         HavenSmokeBtn.IsEnabled = false;
+        SaveSmokeBtn.IsEnabled = false;
+        SetGlobalProgress(true, indeterminate: true);
         string url = HavenUrlBox.Text.Trim();
         string loraName = Path.GetFileNameWithoutExtension(_lastInspection.FilePath);
         double weight = double.TryParse(HavenWeightBox.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double w) ? w : _lastInspection.RecommendedWeight;
@@ -1657,6 +2032,7 @@ public partial class MainWindow : Window
         try
         {
             byte[] pngBytes = await HavenBridgeClient.SmokeTestRenderAsync(url, prompt, loraName, weight);
+            _lastSmokePngBytes = pngBytes;
             using var ms = new MemoryStream(pngBytes);
             var bmp = new BitmapImage();
             bmp.BeginInit();
@@ -1665,6 +2041,8 @@ public partial class MainWindow : Window
             bmp.EndInit();
             bmp.Freeze();
             HavenSmokeImage.Source = bmp;
+            HavenSmokePlaceholder.Visibility = Visibility.Collapsed;
+            SaveSmokeBtn.IsEnabled = true;
             StatusText.Text = $"Haven smoke-test render complete for {loraName} ({LoraForge.Core.Program.FormatSize(pngBytes.Length)}).";
         }
         catch (Exception ex)
@@ -1675,6 +2053,30 @@ public partial class MainWindow : Window
         finally
         {
             HavenSmokeBtn.IsEnabled = true;
+            SaveSmokeBtn.IsEnabled = _lastSmokePngBytes is { Length: > 0 };
+            SetGlobalProgress(false);
+        }
+    }
+
+    private void SaveSmokeRender_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lastSmokePngBytes is null || _lastSmokePngBytes.Length == 0) return;
+        string stem = _lastInspection is not null ? Path.GetFileNameWithoutExtension(_lastInspection.FilePath) : "haven_smoke";
+        var dlg = new SaveFileDialog
+        {
+            Title = "Save Haven Smoke-Test Render",
+            Filter = "PNG Image (*.png)|*.png",
+            FileName = $"{stem}_smoke.png"
+        };
+        if (dlg.ShowDialog() != true) return;
+        try
+        {
+            File.WriteAllBytes(dlg.FileName, _lastSmokePngBytes);
+            StatusText.Text = $"Saved smoke-test render: {dlg.FileName}";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "Save Render Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
