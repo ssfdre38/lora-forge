@@ -1,0 +1,27 @@
+LoRA Forge (lora-forge)
+Copyright (C) 2026 Daniel Elliott / Barrer Software
+
+This software is multi-licensed under:
+- GNU Affero General Public License v3.0 (AGPLv3, see LICENSE)
+- LoRA Forge Commercial License (see COMMERCIAL_LICENSE.md)
+- LoRA Forge Resell, Marketplace & OEM Commercial License (see RESELL_COMMERCIAL_LICENSE.md)
+
+===============================================================================
+Third-Party Notices & Runtime Tool Separation
+===============================================================================
+
+1. Zero-NuGet .NET 10 Core
+   LoraForge.Core, LoraForge.App, LoraForge.Tests, and LoraForge.Launcher are
+   implemented using only the .NET 10 Base Class Library / WPF SDK with zero
+   bundled third-party NuGet dependencies in the repository source tree.
+
+2. Optional External Runtime Tools (not redistributed in source tree)
+   Depending on user-invoked commands, LoRA Forge may orchestrate or generate
+   scripts targeting external third-party tools installed or fetched separately
+   by the end user, each governed by its own upstream license:
+   - SmilingWolf WD14 Tagger v3 models & ONNX Runtime (local tagging venv)
+   - PyTorch / Diffusers / OpenXLA torch_xla (local CPU & Cloud TPU training)
+   - Kohya sd-scripts & musubi-tuner (optional emitted CUDA/video runners)
+   - FFmpeg / FFprobe (optional external media inspection and video framing)
+   - Ollama / OpenAI-compatible Vision LLM endpoints (optional user-configured VLM)
+   - Haven Diffusion / stable-diffusion.cpp (companion inference runtime)

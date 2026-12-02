@@ -1,5 +1,7 @@
 # LoRA Forge
 
+[![License](https://img.shields.io/badge/License-AGPLv3%20%7C%20Commercial%20%7C%20Resell-purple.svg)](#license)
+
 **Zero-bloat .NET 10 dataset preparation, tag hygiene, auto-captioning, and CUDA/Cloud TPU training workbench for diffusion LoRAs — built as the upstream training companion for [haven-diffusion](https://github.com/ssfdre38/haven-diffusion).**
 
 LoRA Forge eliminates fragile local Python web UIs and manual folder-prep hacks on CPU-only Windows hosts. Built as a fast, zero-NuGet `.NET 10` core CLI (`lora-forge`) + dark WPF workbench (`LoraForge`), it audits, stages, cleans captions, and emits ready-to-run cloud training jobs for `SD 1.5`, `SDXL`, `Pony V6 XL`, and `FLUX.1` across both CUDA GPUs (`sd-scripts`) and multi-chip Google Cloud TPUs (`v5litepod` / `v6e` via `diffusers` + `torch_xla`).
@@ -49,4 +51,12 @@ dotnet run -- haven-check --url http://127.0.0.1:1234
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+**Copyright (C) 2026 Daniel Elliott / Barrer Software.**
+
+`lora-forge` is **multi-licensed**:
+
+- **Open Source — GNU Affero General Public License v3.0 (AGPLv3):** Free to use, modify, and distribute for personal, academic, research, and AGPLv3-compliant open-source projects (including full Section 13 network-interaction source disclosure). See [LICENSE](LICENSE).
+- **Commercial License:** Required for closed-source embedding (`LoraForge.Core` / `LoraForge.App`), proprietary SaaS/hosted endpoints, or enterprise deployment without AGPLv3 source disclosure. See [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md).
+- **Resell, Marketplace & OEM Commercial License:** Required for commercial redistribution, paid/metered AI agent skill marketplace listings, white-label SaaS portals, or commercial OEM bundles. See [RESELL_COMMERCIAL_LICENSE.md](RESELL_COMMERCIAL_LICENSE.md).
+
+Runtime tool notices are listed in [NOTICE](NOTICE). Contribution and CLA terms are in [CONTRIBUTING.md](CONTRIBUTING.md).
