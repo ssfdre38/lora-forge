@@ -96,6 +96,7 @@ internal static class Program
               dotnet run -- inspect     <file>     Inspect .safetensors rank, arch, triggers & warnings
               dotnet run -- convert     <in> <out> Streaming binary PEFT -> Haven .safetensors converter
               dotnet run -- haven-check            Probe live Haven Diffusion /api/telemetry
+              dotnet run -- serve [--port 7865]    Start zero-NuGet HTTP REST + SSE API server
               dotnet run -- --version              Show version & copyright metadata
               dotnet run -- --license              Show AGPLv3 / Commercial / Resell license notices
             """);

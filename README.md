@@ -16,6 +16,7 @@ LoRA Forge eliminates fragile local Python web UIs and manual folder-prep hacks 
 - **Local CPU Baseline, CUDA GPU & Multi-Chip Cloud TPU Emitters (Haven-Native Export)**: Supports **zero-GPU local CPU baseline training** (`--backend cpu` / `train-cpu` using isolated private PyTorch CPU venv, two-phase VAE/text-encoder disk pre-caching, physical-core thread tuning, bf16/oneDNN autocast, and local `.safetensors` checkpoint loading), validated CUDA `sd-scripts` / `musubi-tuner` runners, and multi-chip `xmp.spawn` + `MpDeviceLoader` `bf16` `torch_xla` TPU scripts — all exporting **Haven Diffusion / `stable-diffusion.cpp`-native** `.safetensors` checkpoints with `.alpha` scalars and `.json` sidecars.
 - **Video LoRA Studio (Wan 2.1 / Wan 2.2 / LTX-2.x)**: Dedicated video clip auditor (`MP4`, `WebM`, `MOV`, `MKV`, `GIF`, `APNG`, animated `WebP` via `ffprobe` + binary fallback), `ffmpeg` H.264/FPS/frame-count staging (`videos/` + `metadata.jsonl` + `musubi-tuner` `dataset_video.toml`), multi-keyframe WD14 consensus & VLM video auto-captioning, CUDA `musubi-tuner` + multi-chip Cloud TPU `torch_xla` emitters, and Wan/LTX SafeTensors inspection & PEFT→Haven conversion.
 - **SafeTensors Audit, PEFT→Haven Converter & Live Haven Bridge**: Reads LoRA rank, alpha, recommended weight, tensor-key architecture, triggers, and top tags; flags raw PEFT `base_model.model.*` compatibility issues and fixes them in milliseconds via streaming zero-RAM binary conversion (`lora-forge convert`); supports `.loraforge.json` project profiles, one-click Haven `.json` sidecar deployment, and live `sd-server` `/api/telemetry` probing + smoke-test rendering.
+- **Zero-NuGet HTTP REST + SSE API Server (`lora-forge serve`)**: Built-in headless daemon exposing dataset scanning (`/api/scan`), tag hygiene (`/api/tags/analyze`, `/api/tags/apply`), emitter/converter/inspector endpoints, async background jobs (`/api/jobs/prep`, `/api/jobs/wd14`, `/api/jobs/caption`, `/api/jobs/train-cpu`), live Server-Sent Events log streaming (`/api/jobs/{id}/events`), graceful Stop & Save (`/api/jobs/{id}/stop`), loopback-first Bearer authentication, and AGPLv3 Section 13 `/api/health` + `/api/license` notices.
 
 ## Quick Start
 
@@ -47,6 +48,7 @@ dotnet run -- emit /path/to/video_job --arch wan21 --backend cuda --fps 16 --fra
 dotnet run -- inspect /path/to/adapter.safetensors --write-sidecar
 dotnet run -- convert /path/to/peft_lora.safetensors /path/to/haven_lora.safetensors --alpha 16 --trigger my_style
 dotnet run -- haven-check --url http://127.0.0.1:1234
+dotnet run -- serve --host 127.0.0.1 --port 7865 --api-key my-secret-token
 ```
 
 ## License

@@ -47,6 +47,7 @@ public static class Program
                 "inspect" => RunInspect(rest),
                 "convert" => RunConvert(rest),
                 "haven-check" => RunHavenCheckAsync(rest).GetAwaiter().GetResult(),
+                "serve" => RunServeAsync(rest).GetAwaiter().GetResult(),
                 _ => UnknownCommand(cmd)
             };
         }
@@ -727,6 +728,56 @@ public static class Program
         return res.ExitCode;
     }
 
+    private static async Task<int> RunServeAsync(string[] args)
+    {
+        string host = GetStringArg(args, "--host", "127.0.0.1");
+        int port = GetIntArg(args, "--port", 7865);
+        string? apiKey = GetStringArg(args, "--api-key", "");
+        if (string.IsNullOrWhiteSpace(apiKey))
+        {
+            apiKey = Environment.GetEnvironmentVariable("LORAFORGE_API_KEY");
+        }
+        bool allowInsecureRemote = HasFlag(args, "--allow-insecure-remote");
+
+        using var server = new LoraForgeApiServer(new LoraForgeApiServerOptions
+        {
+            Host = host,
+            Port = port,
+            ApiKey = string.IsNullOrWhiteSpace(apiKey) ? null : apiKey,
+            AllowInsecureRemote = allowInsecureRemote
+        });
+
+        using var cts = new CancellationTokenSource();
+        ConsoleCancelEventHandler handler = (_, e) =>
+        {
+            e.Cancel = true;
+            Console.WriteLine("\n[API] Shutting down LoRA Forge API server gracefully...");
+            cts.Cancel();
+        };
+        Console.CancelKeyPress += handler;
+        try
+        {
+            server.Start(cts.Token);
+            Console.WriteLine($"LoRA Forge HTTP REST + SSE API Server listening on {server.BaseUrl}");
+            Console.WriteLine($"  Auth   : {(string.IsNullOrWhiteSpace(apiKey) ? "Disabled (loopback only)" : "Bearer token required")}");
+            Console.WriteLine("  Routes : GET /api/health, GET /api/license, GET /api/jobs, GET /api/jobs/{id}/events (SSE)");
+            Console.WriteLine("           POST /api/scan, /api/video/scan, /api/tags/analyze, /api/tags/apply, /api/emit, /api/inspect, /api/convert, /api/haven/check");
+            Console.WriteLine("           POST /api/jobs/prep, /api/jobs/wd14, /api/jobs/caption, /api/jobs/train-cpu, /api/jobs/{id}/stop");
+            Console.WriteLine("Press Ctrl+C to stop.");
+            try
+            {
+                await Task.Delay(Timeout.Infinite, cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            await server.StopAsync().ConfigureAwait(false);
+            return 0;
+        }
+        finally
+        {
+            Console.CancelKeyPress -= handler;
+        }
+    }
+
     private static int UnknownCommand(string cmd)
     {
         Console.Error.WriteLine($"Unknown command '{cmd}'. Run --help for usage.");
@@ -751,6 +802,7 @@ public static class Program
               inspect     <adapter.safetensors> [--write-sidecar] [--trigger word]
               convert     <in.safetensors> <out.safetensors> [--arch sd15|sdxl|ponyxl|flux1] [--alpha 16] [--trigger word]
               haven-check [--url http://127.0.0.1:1234]
+              serve       [--host 127.0.0.1] [--port 7865] [--api-key secret] [--allow-insecure-remote]
               --version   Show version and copyright metadata
               --license   Show AGPLv3 / Commercial / Resell license notices & source URL
             """);

@@ -3,6 +3,8 @@
 
 using System.Buffers.Binary;
 using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
@@ -54,6 +56,7 @@ public static class TestRunner
             Test("VideoConfigEmittersAndSafeTensorsWanLtx", () => TestVideoEmittersAndSafeTensors(tempRoot));
             Test("LocalCpuBaselineEmittersAndProfileRoundTrip", () => TestLocalCpuBaselineEmitters(tempRoot));
             Test("LicenseMetadataAndSecurityHardening", () => TestLicenseAndSecurityHardening(tempRoot));
+            Test("ApiServerRestAuthAndSseStreaming", () => TestApiServerRestAuthAndSseAsync(tempRoot).GetAwaiter().GetResult());
         }
         finally
         {
@@ -1361,6 +1364,132 @@ public static class TestRunner
         Assert(blockedScheme, "ValidateHttpBaseUrl must reject non-http(s) URI schemes");
         Assert(HavenBridgeClient.ValidateHttpBaseUrl("http://127.0.0.1:1234/") == "http://127.0.0.1:1234",
             "ValidateHttpBaseUrl should normalize valid http URLs");
+    }
+
+    private static int GetFreeLoopbackPort()
+    {
+        using var sock = new TcpListener(IPAddress.Loopback, 0);
+        sock.Start();
+        int port = ((IPEndPoint)sock.LocalEndpoint).Port;
+        sock.Stop();
+        return port;
+    }
+
+    private static async Task TestApiServerRestAuthAndSseAsync(string root)
+    {
+        // 1. Non-loopback bind without API key must be refused unless explicitly opted in.
+        bool refusedRemote = false;
+        try
+        {
+            using var badSrv = new LoraForgeApiServer(new LoraForgeApiServerOptions { Host = "0.0.0.0", Port = 19999 });
+        }
+        catch (InvalidOperationException)
+        {
+            refusedRemote = true;
+        }
+        Assert(refusedRemote, "API server must refuse non-loopback bind without --api-key");
+
+        // 2. Prepare small test dataset + mock PEFT SafeTensors for live HTTP API testing.
+        string dsDir = Path.Combine(root, "api_ds");
+        string prepOut = Path.Combine(root, "api_prep_out");
+        Directory.CreateDirectory(dsDir);
+        File.WriteAllBytes(Path.Combine(dsDir, "hero.png"), MakeFakePng(512, 512, 77));
+        File.WriteAllText(Path.Combine(dsDir, "hero.txt"), "api_tok, 1girl, solo, studio lighting");
+
+        string peftIn = Path.Combine(root, "api_peft.safetensors");
+        string havenOut = Path.Combine(root, "api_haven.safetensors");
+        string peftHeader = """{"base_model.model.unet.down_blocks.0.attentions.0.transformer_blocks.0.attn2.to_k.lora_A.weight":{"dtype":"F16","shape":[8,768],"data_offsets":[0,12288]},"base_model.model.unet.down_blocks.0.attentions.0.transformer_blocks.0.attn2.to_k.lora_B.weight":{"dtype":"F16","shape":[320,8],"data_offsets":[12288,17408]}}""";
+        WriteMockSafeTensors(peftIn, peftHeader, 17408);
+
+        int port = GetFreeLoopbackPort();
+        const string secret = "test-barrer-secret-key-99";
+        using var server = new LoraForgeApiServer(new LoraForgeApiServerOptions
+        {
+            Host = "127.0.0.1",
+            Port = port,
+            ApiKey = secret
+        });
+        server.Start();
+
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri(server.BaseUrl), Timeout = TimeSpan.FromSeconds(15) };
+
+            // 3. Public health & AGPLv3 Section 13 license endpoints require no auth.
+            var healthResp = await http.GetAsync("/api/health");
+            Assert(healthResp.StatusCode == HttpStatusCode.OK, $"Expected 200 /api/health, got {healthResp.StatusCode}");
+            string healthBody = await healthResp.Content.ReadAsStringAsync();
+            Assert(healthBody.Contains("Barrer Software") && healthBody.Contains("https://github.com/ssfdre38/lora-forge"),
+                "Health endpoint must expose copyright and source_url");
+
+            var licResp = await http.GetAsync("/api/license");
+            Assert(licResp.StatusCode == HttpStatusCode.OK, $"Expected 200 /api/license, got {licResp.StatusCode}");
+            string licBody = await licResp.Content.ReadAsStringAsync();
+            Assert(licBody.Contains("AGPL-3.0-only") && licBody.Contains("100% to the user"), "Unexpected /api/license body");
+
+            // 4. Protected routes return 401 without valid Bearer token.
+            var unauthResp = await http.PostAsync("/api/scan", new StringContent(JsonSerializer.Serialize(new { directory = dsDir }), Encoding.UTF8, "application/json"));
+            Assert(unauthResp.StatusCode == HttpStatusCode.Unauthorized, $"Expected 401 without Bearer token, got {unauthResp.StatusCode}");
+
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secret);
+
+            // 5. Synchronous endpoints: /api/scan, /api/tags/analyze, /api/emit, /api/convert, /api/inspect
+            var scanResp = await http.PostAsync("/api/scan", new StringContent(JsonSerializer.Serialize(new { directory = dsDir, resolution = 512 }), Encoding.UTF8, "application/json"));
+            Assert(scanResp.StatusCode == HttpStatusCode.OK, $"Scan failed: {scanResp.StatusCode}");
+            using (var scanDoc = JsonDocument.Parse(await scanResp.Content.ReadAsStringAsync()))
+            {
+                Assert(scanDoc.RootElement.GetProperty("curated_clean_count").GetInt32() == 1, "Expected 1 clean image from /api/scan");
+            }
+
+            var tagsResp = await http.PostAsync("/api/tags/analyze", new StringContent(JsonSerializer.Serialize(new { directory = dsDir }), Encoding.UTF8, "application/json"));
+            Assert(tagsResp.StatusCode == HttpStatusCode.OK, $"Tags analyze failed: {tagsResp.StatusCode}");
+            Assert((await tagsResp.Content.ReadAsStringAsync()).Contains("api_tok"), "Expected api_tok in /api/tags/analyze");
+
+            var emitResp = await http.PostAsync("/api/emit", new StringContent(JsonSerializer.Serialize(new { arch = "sd15", backend = "cpu", name = "api_lora", trigger = "api_tok" }), Encoding.UTF8, "application/json"));
+            Assert(emitResp.StatusCode == HttpStatusCode.OK, $"Emit failed: {emitResp.StatusCode}");
+            Assert((await emitResp.Content.ReadAsStringAsync()).Contains("train_lora_cpu.py"), "Expected train_lora_cpu.py from /api/emit");
+
+            var convResp = await http.PostAsync("/api/convert", new StringContent(JsonSerializer.Serialize(new { input_path = peftIn, output_path = havenOut, trigger = "api_tok" }), Encoding.UTF8, "application/json"));
+            Assert(convResp.StatusCode == HttpStatusCode.OK && File.Exists(havenOut), $"Convert failed: {convResp.StatusCode}");
+
+            var inspResp = await http.PostAsync("/api/inspect", new StringContent(JsonSerializer.Serialize(new { path = havenOut }), Encoding.UTF8, "application/json"));
+            Assert(inspResp.StatusCode == HttpStatusCode.OK, $"Inspect failed: {inspResp.StatusCode}");
+            Assert((await inspResp.Content.ReadAsStringAsync()).Contains("\"detected_architecture\": \"sd15\""), "Expected sd15 from /api/inspect");
+
+            // 6. Async background job (/api/jobs/prep) + real-time SSE stream (/api/jobs/{id}/events)
+            var prepReq = JsonSerializer.Serialize(new
+            {
+                source_directory = dsDir,
+                output_directory = prepOut,
+                trigger = "api_tok",
+                repeats = 2,
+                hardlink = false
+            });
+            var jobResp = await http.PostAsync("/api/jobs/prep", new StringContent(prepReq, Encoding.UTF8, "application/json"));
+            Assert(jobResp.StatusCode == HttpStatusCode.Accepted, $"Expected 202 Accepted for /api/jobs/prep, got {jobResp.StatusCode}");
+            string jobId;
+            string eventsUrl;
+            using (var jobDoc = JsonDocument.Parse(await jobResp.Content.ReadAsStringAsync()))
+            {
+                jobId = jobDoc.RootElement.GetProperty("job_id").GetString()!;
+                eventsUrl = jobDoc.RootElement.GetProperty("events_url").GetString()!;
+            }
+
+            string sseText = await http.GetStringAsync(eventsUrl);
+            Assert(sseText.Contains("event: log") && sseText.Contains("event: done") && sseText.Contains("completed"),
+                $"Expected log + done SSE events, got: {sseText}");
+
+            var statusResp = await http.GetAsync($"/api/jobs/{jobId}");
+            Assert(statusResp.StatusCode == HttpStatusCode.OK, $"Expected 200 on job status, got {statusResp.StatusCode}");
+            using (var stDoc = JsonDocument.Parse(await statusResp.Content.ReadAsStringAsync()))
+            {
+                Assert(stDoc.RootElement.GetProperty("status").GetString() == "completed", "Expected completed prep job status");
+            }
+        }
+        finally
+        {
+            await server.StopAsync();
+        }
     }
 
     private static void WriteGradientBmp(string path, int w, int h, bool invert)
