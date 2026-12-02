@@ -394,7 +394,12 @@ def compute_diffusion_loss(
             {
                 throw new InvalidOperationException($"Refusing to emit invalid or rooted filename: '{name}'.");
             }
-            string dest = Path.GetFullPath(Path.Combine(fullOutDir, name));
+            string normalizedRel = name.Replace('\\', '/');
+            if (normalizedRel.StartsWith('/') || normalizedRel.Split('/').Any(seg => seg == ".."))
+            {
+                throw new InvalidOperationException($"Refusing to emit file outside output directory: '{name}'.");
+            }
+            string dest = Path.GetFullPath(Path.Combine(fullOutDir, normalizedRel));
             if (!dest.StartsWith(outDirWithSep, StringComparison.OrdinalIgnoreCase))
             {
                 throw new InvalidOperationException($"Refusing to emit file outside output directory: '{name}'.");

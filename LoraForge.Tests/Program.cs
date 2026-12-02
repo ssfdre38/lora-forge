@@ -1292,25 +1292,28 @@ public static class TestRunner
             "Missing SPDX header in Local CPU bundle scripts");
         Assert(Wd14Tagger.EmitWorkerScript().Contains("SPDX-License-Identifier"), "Missing SPDX header in WD14 worker script");
 
-        // 3. Path traversal rejection in WritePlanToDirectory.
-        var traversalPlan = new TrainingPlan
+        // 3. Path traversal rejection in WritePlanToDirectory (both POSIX '/' and Windows '\' separators).
+        foreach (string badName in new[] { "../escaped.txt", "..\\escaped.txt" })
         {
-            EffectiveBatchSize = 1,
-            StepsPerEpoch = 1,
-            TotalSteps = 1,
-            EstimatedVramGb = 1,
-            EmittedFiles = new Dictionary<string, string> { ["..\\escaped.txt"] = "nope" }
-        };
-        bool blockedTraversal = false;
-        try
-        {
-            TrainingConfigEmitter.WritePlanToDirectory(traversalPlan, Path.Combine(root, "safe_out"));
+            var traversalPlan = new TrainingPlan
+            {
+                EffectiveBatchSize = 1,
+                StepsPerEpoch = 1,
+                TotalSteps = 1,
+                EstimatedVramGb = 1,
+                EmittedFiles = new Dictionary<string, string> { [badName] = "nope" }
+            };
+            bool blockedTraversal = false;
+            try
+            {
+                TrainingConfigEmitter.WritePlanToDirectory(traversalPlan, Path.Combine(root, "safe_out"));
+            }
+            catch (InvalidOperationException)
+            {
+                blockedTraversal = true;
+            }
+            Assert(blockedTraversal, $"WritePlanToDirectory must block relative '..' path traversal ('{badName}')");
         }
-        catch (InvalidOperationException)
-        {
-            blockedTraversal = true;
-        }
-        Assert(blockedTraversal, "WritePlanToDirectory must block relative '..' path traversal");
 
         // 4. SafeTensorsConverter rejects duplicate output key collision and negative shapes.
         string dupSt = Path.Combine(root, "dup_collision.safetensors");
