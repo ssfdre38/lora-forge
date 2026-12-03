@@ -291,7 +291,7 @@ tr:hover td { background: #1E2638; }
       </div>
 
       <div class="sidebar-footer">
-        <div id="footerVer">v0.4.3 • &copy; 2026 Daniel Elliott / Barrer Software</div>
+        <div id="footerVer">v0.4.4 • &copy; 2026 Daniel Elliott / Barrer Software</div>
         <div>
           <a id="licenseLink">AGPLv3 | Commercial | Resell</a> &bull;
           <a href="https://github.com/ssfdre38/lora-forge" target="_blank" rel="noopener">Source</a>
@@ -1180,9 +1180,9 @@ tr:hover td { background: #1E2638; }
       const dot = document.createElement('span'); dot.className = 'dot';
       pill.appendChild(dot);
       pill.appendChild(document.createTextNode(
-        (h.auth_required && !state.apiKey ? 'AUTH REQUIRED' : 'ONLINE') + ' • v' + (h.version || '0.4.3') + ' • ' + (h.cpu_logical_cores || '?') + 'T'
+        (h.auth_required && !state.apiKey ? 'AUTH REQUIRED' : 'ONLINE') + ' • v' + (h.version || '0.4.4') + ' • ' + (h.cpu_logical_cores || '?') + 'T'
       ));
-      $('footerVer').textContent = 'v' + (h.version || '0.4.3') + ' • © 2026 Daniel Elliott / Barrer Software';
+      $('footerVer').textContent = 'v' + (h.version || '0.4.4') + ' • © 2026 Daniel Elliott / Barrer Software';
       $('statusMeta').textContent = (h.bind_host ? (h.bind_host + ':' + h.bind_port + ' | ') : '') + (h.os || '') + ' | active jobs: ' + (h.active_jobs || 0);
       if (h.auth_required && !state.apiKey) openModal('authModal');
     } catch {

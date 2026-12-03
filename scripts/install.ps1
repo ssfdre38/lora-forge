@@ -4,7 +4,7 @@
 # LoRA Forge Windows x64 1-Line Installer (WPF Workbench + CLI + Headless Web UI)
 # Usage:
 #   irm https://raw.githubusercontent.com/ssfdre38/lora-forge/main/scripts/install.ps1 | iex
-#   .\install.ps1 -Version v0.4.3 -BindHost 100.64.0.10 -Port 8865 -ApiKey "my-secret"
+#   .\install.ps1 -Version v0.4.4 -BindHost 100.64.0.10 -Port 8865 -ApiKey "my-secret"
 
 param(
   [string]$Version = "latest",
@@ -67,7 +67,7 @@ if ($Version -eq "latest") {
   $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "LoRA-Forge-Installer" }
   $Version = $rel.tag_name
   if ([string]::IsNullOrWhiteSpace($Version)) {
-    throw "Could not determine latest release tag. Pass -Version v0.4.3 explicitly."
+    throw "Could not determine latest release tag. Pass -Version v0.4.4 explicitly."
   }
 }
 

@@ -7,12 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version label (e.g. v0.4.3)'
+        description: 'Release version label (e.g. v0.4.4)'
         required: false
-        default: 'v0.4.3'
+        default: 'v0.4.4'
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   verify:
@@ -49,12 +51,15 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v0.4.3" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v0.4.4" }
           $verNum = $tag.TrimStart('v')
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "ver=$verNum" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - name: Publish Self-Contained Windows x64 Workbench, CLI & Inno Setup Installer
         shell: pwsh
+        env:
+          SIGN_CERT_PFX_BASE64: ${{ secrets.SIGN_CERT_PFX_BASE64 }}
+          SIGN_CERT_PASSWORD: ${{ secrets.SIGN_CERT_PASSWORD }}
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
           $verNum = "${{ steps.ver.outputs.ver }}"
@@ -62,6 +67,23 @@ jobs:
           $appOut = Join-Path $env:RUNNER_TEMP "pub-app"
           $cliOut = Join-Path $env:RUNNER_TEMP "pub-cli"
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
+
+          $pfxPath = $null
+          $signtool = $null
+          if (-not [string]::IsNullOrWhiteSpace($env:SIGN_CERT_PFX_BASE64)) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "barrer-codesign.pfx"
+            [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:SIGN_CERT_PFX_BASE64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw "SIGN_CERT_PFX_BASE64 is configured, but signtool.exe was not found." }
+            Write-Host "Authenticode signing enabled via $signtool"
+          }
+
+          function Sign-Artifact([string]$TargetPath) {
+            if (-not $pfxPath -or -not $signtool) { return }
+            & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfxPath /p $env:SIGN_CERT_PASSWORD $TargetPath
+            if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $TargetPath" }
+          }
 
           dotnet publish LoraForge.App/LoraForge.App.csproj -c Release -r win-x64 --self-contained true `
             -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
@@ -73,6 +95,8 @@ jobs:
 
           Copy-Item "$appOut\LoraForge.exe" "$stage\"
           Copy-Item "$cliOut\lora-forge.exe" "$stage\"
+          Sign-Artifact "$stage\LoraForge.exe"
+          Sign-Artifact "$stage\lora-forge.exe"
           foreach ($doc in @("README.md", "LICENSE", "NOTICE", "COMMERCIAL_LICENSE.md", "RESELL_COMMERCIAL_LICENSE.md", "SECURITY.md")) {
             Copy-Item $doc "$stage\"
           }
@@ -87,13 +111,14 @@ jobs:
           "$hash  LoraForge-$tag-win-x64.zip" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii -NoNewline
           Write-Host "Packaged portable archive $zipPath ($hash)"
 
+          # Pin commercial-clean Inno Setup 6.7.1 (supports modern dark style + PNG wizard art)
           $iscc = @(
-            (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
             "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-            "C:\Program Files\Inno Setup 6\ISCC.exe"
+            "C:\Program Files\Inno Setup 6\ISCC.exe",
+            (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
           ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
           if (-not $iscc) {
-            choco install innosetup -y --no-progress
+            choco install innosetup --version=6.7.1 -y --no-progress
             $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           }
           & "installer\build-installer-license.ps1"
@@ -101,6 +126,8 @@ jobs:
           $setupName = "LoraForge-Setup-v$verNum-win-x64.exe"
           $setupPath = Join-Path $env:RUNNER_TEMP $setupName
           if (-not (Test-Path $setupPath)) { throw "Expected installer not found: $setupPath" }
+          Sign-Artifact $setupPath
+          if ($pfxPath -and (Test-Path $pfxPath)) { Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue }
           $setupHash = (Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
           "$setupHash  $setupName" | Out-File -FilePath "$setupPath.sha256" -Encoding ascii -NoNewline
           Write-Host "Packaged Windows installer $setupPath ($setupHash)"
@@ -128,7 +155,7 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
             TAG="${{ inputs.tag }}"
           fi
-          TAG="${TAG:-v0.4.3}"
+          TAG="${TAG:-v0.4.4}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
       - name: Publish Self-Contained Linux x64 CLI + REST Daemon
         run: |
@@ -167,6 +194,13 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Generate GitHub Sigstore Build Provenance Attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/LoraForge-Setup-*.exe
+            dist/LoraForge-*.zip
+            dist/LoraForge-*.tar.gz
       - name: Assemble SHA256SUMS.txt & Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

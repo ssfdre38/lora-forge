@@ -3,10 +3,10 @@
 ;
 ; LoRA Forge Windows Installer (Inno Setup 6.6+ / 7.x)
 ; Build via CI or locally:
-;   iscc /DAppVersion=0.4.3 /DStageDir=path\to\staged /DOutDir=path\to\out installer\LoraForge.iss
+;   iscc /DAppVersion=0.4.4 /DStageDir=path\to\staged /DOutDir=path\to\out installer\LoraForge.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.4.3"
+  #define AppVersion "0.4.4"
 #endif
 #ifndef StageDir
   #define StageDir "..\dist\win-x64"
@@ -24,6 +24,12 @@ AppPublisher=Barrer Software (Grey Liquid Labs)
 AppPublisherURL=https://grey-liquid.com/lora-forge.html
 AppSupportURL=https://github.com/ssfdre38/lora-forge/issues
 AppUpdatesURL=https://github.com/ssfdre38/lora-forge/releases
+VersionInfoCompany=Barrer Software (Grey Liquid Labs)
+VersionInfoDescription=LoRA Forge Setup - Universal Diffusion LoRA Studio
+VersionInfoCopyright=Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+VersionInfoProductName=LoRA Forge
+VersionInfoProductTextVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}.0
 DefaultDirName={autopf}\LoRA Forge
 DefaultGroupName=LoRA Forge
 AllowNoIcons=yes

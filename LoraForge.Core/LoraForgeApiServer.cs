@@ -535,7 +535,7 @@ public sealed class LoraForgeApiServer : IDisposable
 
     private object BuildHealthPayload()
     {
-        string ver = typeof(LoraForgeApiServer).Assembly.GetName().Version?.ToString(3) ?? "0.4.3";
+        string ver = typeof(LoraForgeApiServer).Assembly.GetName().Version?.ToString(3) ?? "0.4.4";
         int active = _jobs.Values.Count(j => j.Status is "queued" or "running" or "stopping");
         return new
         {

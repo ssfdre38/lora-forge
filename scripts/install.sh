@@ -107,7 +107,7 @@ if [ "$VERSION" = "latest" ]; then
   echo "[LoRA Forge] Resolving latest GitHub release..."
   VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   if [ -z "$VERSION" ]; then
-    echo "[LoRA Forge] Could not resolve latest release tag. Pass --version v0.4.3 explicitly." >&2
+    echo "[LoRA Forge] Could not resolve latest release tag. Pass --version v0.4.4 explicitly." >&2
     exit 1
   fi
 fi
