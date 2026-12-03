@@ -16,7 +16,7 @@ jobs:
           dotnet-version: '10.0.x'
       - name: Verify License Shield, Security Policy, Installer Scripts & SPDX Headers
         run: |
-          for doc in LICENSE NOTICE COMMERCIAL_LICENSE.md RESELL_COMMERCIAL_LICENSE.md CONTRIBUTING.md SECURITY.md Directory.Build.props installer/LoraForge.iss installer/INSTALLER_LICENSE.txt installer/build-installer-license.ps1 installer/lora-forge.service scripts/install.sh scripts/install.ps1; do
+          for doc in LICENSE NOTICE COMMERCIAL_LICENSE.md RESELL_COMMERCIAL_LICENSE.md CONTRIBUTING.md SECURITY.md Directory.Build.props installer/LoraForge.iss installer/INSTALLER_LICENSE.txt installer/build-installer-license.ps1 installer/wizard-banner.svg installer/wizard-banner.png installer/wizard-small.png installer/lora-forge.service scripts/install.sh scripts/install.ps1; do
             test -f "$doc" || { echo "Missing mandatory compliance/installer file: $doc"; exit 1; }
           done
           grep -q "SECTION 1 - COMMERCIAL LICENSE" installer/INSTALLER_LICENSE.txt || { echo "Missing Commercial License section in installer/INSTALLER_LICENSE.txt"; exit 1; }

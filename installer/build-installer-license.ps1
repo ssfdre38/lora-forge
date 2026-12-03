@@ -27,62 +27,70 @@ $resellText     = Read-NormalizedText (Join-Path $RepoRoot "RESELL_COMMERCIAL_LI
 $agplText       = Read-NormalizedText (Join-Path $RepoRoot "LICENSE")
 
 $preamble = @"
-==============================================================================
+============================================================
 LoRA Forge - MULTI-LICENSING AGREEMENT (3 LICENSES)
-Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
-SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
-==============================================================================
+Copyright (C) 2026 Daniel Elliott / Barrer Software.
+SPDX: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial
+============================================================
 
-LoRA Forge is multi-licensed under THREE licenses. Depending on how you use,
-embed, host, or redistribute this software, one of the following applies:
+LoRA Forge is multi-licensed under THREE licenses. Depending
+on how you use, embed, host, or redistribute this software,
+one of the following applies:
 
-  1. GNU AFFERO GENERAL PUBLIC LICENSE v3.0 (AGPLv3) - FREE / OPEN SOURCE
-     Free for personal, academic, research, and AGPLv3-compliant open-source
-     use (including full Section 13 network-interaction source disclosure).
-     Full verbatim text: Section 3 below (installed as: LICENSE).
+  1. GNU AFFERO GENERAL PUBLIC LICENSE v3.0 (AGPLv3)
+     FREE / OPEN SOURCE
+     Free for personal, academic, research, and AGPLv3-
+     compliant open-source use (including full Section 13
+     network-interaction source disclosure).
+     Full verbatim text: Section 3 below (file: LICENSE).
 
-  2. COMMERCIAL LICENSE - PROPRIETARY / ENTERPRISE / HOSTED SAAS
-     Required for closed-source embedding (LoraForge.Core / LoraForge.App),
-     proprietary SaaS / hosted APIs, or enterprise deployment without AGPLv3
-     source disclosure.
-     Full text: Section 1 below (installed as: COMMERCIAL_LICENSE.md).
+  2. COMMERCIAL LICENSE
+     PROPRIETARY / ENTERPRISE / HOSTED SAAS
+     Required for closed-source embedding (LoraForge.Core /
+     LoraForge.App), proprietary SaaS / hosted APIs, or
+     enterprise deployment without AGPLv3 source disclosure.
+     Full text: Section 1 below (file: COMMERCIAL_LICENSE.md).
 
   3. RESELL, MARKETPLACE & OEM COMMERCIAL LICENSE
-     Required for commercial redistribution, paid or metered AI agent skill
-     marketplaces, white-label multi-tenant platforms, or OEM bundles.
-     Full text: Section 2 below (installed as: RESELL_COMMERCIAL_LICENSE.md).
+     Required for commercial redistribution, paid or metered
+     AI agent skill marketplaces, white-label multi-tenant
+     platforms, or OEM bundles.
+     Full text: Section 2 below
+     (file: RESELL_COMMERCIAL_LICENSE.md).
 
 YOUR OUTPUTS ARE 100% YOURS (ZERO COPYLEFT ON YOUR WEIGHTS):
-Datasets you organize, captions (.txt / metadata.jsonl) you generate or clean,
-and trained LoRA weights (.safetensors) produced by running LoRA Forge belong
-100% to you under whatever license you choose - even under GNU AGPLv3.
+Datasets you organize, captions (.txt / metadata.jsonl) you
+generate or clean, and trained LoRA weights (.safetensors)
+produced by running LoRA Forge belong 100% to you under
+whatever license you choose - even under GNU AGPLv3.
 
 Commercial & Resell Licensing: ssfdre38@gmail.com
+Official Website             : https://grey-liquid.com
 Official Repository          : https://github.com/ssfdre38/lora-forge
 
-By accepting this agreement and installing LoRA Forge without a separate
-countersigned Commercial or Resell Commercial License from Barrer Software,
-you accept and agree to comply with the GNU Affero General Public License
-v3.0 (AGPLv3) set forth in Section 3 below. All three license documents
-(LICENSE, COMMERCIAL_LICENSE.md, RESELL_COMMERCIAL_LICENSE.md) plus NOTICE
-are also installed in the application directory.
+By accepting this agreement and installing LoRA Forge without
+a separate countersigned Commercial or Resell Commercial
+License from Barrer Software, you accept and agree to comply
+with the GNU Affero General Public License v3.0 (AGPLv3) set
+forth in Section 3 below. All three license documents plus
+NOTICE are also installed in the application directory.
 
-==============================================================================
+============================================================
 SECTION 1 - COMMERCIAL LICENSE (COMMERCIAL_LICENSE.md)
-==============================================================================
+============================================================
 
 $commercialText
 
-==============================================================================
+============================================================
 SECTION 2 - RESELL, MARKETPLACE & OEM COMMERCIAL LICENSE
             (RESELL_COMMERCIAL_LICENSE.md)
-==============================================================================
+============================================================
 
 $resellText
 
-==============================================================================
-SECTION 3 - GNU AFFERO GENERAL PUBLIC LICENSE v3.0 (LICENSE - VERBATIM)
-==============================================================================
+============================================================
+SECTION 3 - GNU AFFERO GENERAL PUBLIC LICENSE v3.0 (VERBATIM)
+============================================================
 
 $agplText
 "@
