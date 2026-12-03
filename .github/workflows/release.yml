@@ -96,6 +96,7 @@ jobs:
             choco install innosetup -y --no-progress
             $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           }
+          & "installer\build-installer-license.ps1"
           & $iscc "/DAppVersion=$verNum" "/DStageDir=$stage" "/DOutDir=$env:RUNNER_TEMP" "installer\LoraForge.iss"
           $setupName = "LoraForge-Setup-v$verNum-win-x64.exe"
           $setupPath = Join-Path $env:RUNNER_TEMP $setupName
