@@ -200,7 +200,44 @@ tr:hover td { background: #1E2638; }
   width: min(560px, 92vw); max-height: 85vh; background: var(--panel); border: 1px solid var(--border-hi);
   border-radius: 10px; padding: 18px; display: flex; flex-direction: column; gap: 12px; overflow: auto;
 }
+.modal.modal-wide { width: min(780px, 95vw); }
 .modal h3 { margin: 0; font-size: 15px; }
+
+.fs-roots { display: flex; flex-wrap: wrap; gap: 6px; }
+.fs-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px; border-radius: 6px;
+  background: var(--input); border: 1px solid var(--border); color: var(--text);
+  font-size: 11.5px; cursor: pointer; max-width: 100%; transition: border-color .12s, background .12s;
+}
+.fs-chip:hover { border-color: var(--violet); background: #1A2131; }
+.fs-chip.active { border-color: var(--violet); background: #232A40; }
+.fs-chip.net { border-color: #06B6D466; }
+.fs-chip.offline { opacity: 0.55; }
+.fs-badge {
+  font-size: 9.5px; font-weight: 700; letter-spacing: .04em; padding: 1px 5px; border-radius: 4px;
+  background: #0B2C36; border: 1px solid var(--cyan); color: #22D3EE; text-transform: uppercase;
+}
+.fs-badge.local { background: #1E2430; border-color: #3E4B63; color: var(--muted); }
+.fs-sub { color: var(--dim); font-family: var(--mono); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.fs-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); }
+.fs-list { height: 320px; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--input); }
+.fs-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 10px; border-bottom: 1px solid #1A202D; cursor: pointer; font-size: 12px;
+}
+.fs-row:hover { background: #1E2638; }
+.fs-row.selected { background: #272347; box-shadow: inset 3px 0 0 var(--violet); }
+.fs-row-main { display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; }
+.fs-row-kind { font-family: var(--mono); font-size: 10px; color: var(--dim); min-width: 34px; text-transform: uppercase; }
+.fs-row-kind.dir { color: var(--amber); font-weight: 700; }
+.fs-row-kind.file { color: var(--cyan); font-weight: 700; }
+.fs-row-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.fs-row-name.dir { font-weight: 600; color: #F1F5F9; }
+.fs-row-name.file { font-family: var(--mono); color: #A5F3FC; }
+.fs-row-size { font-family: var(--mono); font-size: 11px; color: var(--dim); white-space: nowrap; }
+.fs-empty { padding: 28px 16px; text-align: center; color: var(--dim); font-size: 12px; }
+.fs-err { color: #FCA5A5; background: #2B1114; border: 1px solid #EF444466; border-radius: 6px; padding: 8px 10px; font-size: 11.5px; display: none; }
+.fs-err.visible { display: block; }
 
 @media (max-width: 1080px) {
   .body { grid-template-columns: 195px 1fr; }
@@ -254,7 +291,7 @@ tr:hover td { background: #1E2638; }
       </div>
 
       <div class="sidebar-footer">
-        <div id="footerVer">v0.3.0 • &copy; 2026 Daniel Elliott / Barrer Software</div>
+        <div id="footerVer">v0.4.2 • &copy; 2026 Daniel Elliott / Barrer Software</div>
         <div>
           <a id="licenseLink">AGPLv3 | Commercial | Resell</a> &bull;
           <a href="https://github.com/ssfdre38/lora-forge" target="_blank" rel="noopener">Source</a>
@@ -268,7 +305,8 @@ tr:hover td { background: #1E2638; }
       <section id="tab-scan" class="view active">
         <div class="card">
           <div class="row-nowrap">
-            <input id="scanDir" type="text" placeholder="Server dataset folder path (e.g. /data/dataset or D:\lora-training\set)">
+            <input id="scanDir" type="text" placeholder="Server or network dataset folder (e.g. D:\datasets, \\nas\share, or /mnt/nas)">
+            <button class="btn sec" type="button" data-browse="scanDir" data-browse-mode="dirs">Browse...</button>
             <button id="runScanBtn" class="btn" type="button">Scan Dataset</button>
           </div>
           <div class="row" style="margin-top:10px;">
@@ -320,8 +358,8 @@ tr:hover td { background: #1E2638; }
               <div class="field"><label>Trigger Token</label><input id="prepTrigger" type="text" value="concept_style"></div>
               <div class="field"><label>Repeats (Kohya)</label><input id="prepRepeats" type="number" value="5"></div>
             </div>
-            <div class="field"><label>Source Directory</label><input id="prepSrc" type="text" placeholder="Defaults to Scanned folder"></div>
-            <div class="field"><label>Staged Output Directory</label><input id="prepDst" type="text" placeholder="/data/staged"></div>
+            <div class="field"><label>Source Directory</label><div class="row-nowrap"><input id="prepSrc" type="text" placeholder="Defaults to Scanned folder"><button class="btn sec sm" type="button" data-browse="prepSrc" data-browse-mode="dirs">Browse...</button></div></div>
+            <div class="field"><label>Staged Output Directory</label><div class="row-nowrap"><input id="prepDst" type="text" placeholder="/data/staged or \\nas\staged"><button class="btn sec sm" type="button" data-browse="prepDst" data-browse-mode="dirs">Browse...</button></div></div>
             <div class="grid-2" style="gap:8px;">
               <div class="field"><label>Layout</label>
                 <select id="prepLayout"><option value="kohya">Kohya (train/N_trigger)</option><option value="flat">Flat Diffusers (images + JSONL)</option></select>
@@ -346,7 +384,7 @@ tr:hover td { background: #1E2638; }
                 <option value="vlm">Ollama / OpenAI Vision LLM (VLM)</option>
               </select>
             </div>
-            <div class="field"><label>Target Directory</label><input id="capDir" type="text" placeholder="Defaults to Scanned or Staged folder"></div>
+            <div class="field"><label>Target Directory</label><div class="row-nowrap"><input id="capDir" type="text" placeholder="Defaults to Scanned or Staged folder"><button class="btn sec sm" type="button" data-browse="capDir" data-browse-mode="dirs">Browse...</button></div></div>
             <div id="capWd14Panel">
               <div class="grid-3">
                 <div class="field"><label>WD14 Model</label>
@@ -389,6 +427,7 @@ tr:hover td { background: #1E2638; }
         <div class="card">
           <div class="row-nowrap">
             <input id="tagDir" type="text" placeholder="Directory containing .txt / .caption sidecars">
+            <button class="btn sec" type="button" data-browse="tagDir" data-browse-mode="dirs">Browse...</button>
             <button id="analyzeTagsBtn" class="btn" type="button">Analyze Tags</button>
           </div>
         </div>
@@ -454,7 +493,7 @@ tr:hover td { background: #1E2638; }
                 <option value="tpu">Cloud TPU (v5litepod / v6e + torch_xla)</option>
               </select>
             </div>
-            <div class="field"><label>Base Model ID / Local .safetensors (blank = arch default)</label><input id="trBaseModel" type="text" placeholder="e.g. runwayml/stable-diffusion-v1-5"></div>
+            <div class="field"><label>Base Model ID / Local .safetensors (blank = arch default)</label><div class="row-nowrap"><input id="trBaseModel" type="text" placeholder="e.g. runwayml/stable-diffusion-v1-5"><button class="btn sec sm" type="button" data-browse="trBaseModel" data-browse-mode="safetensors">Browse...</button></div></div>
             <div class="grid-4">
               <div class="field"><label>Res</label><input id="trRes" type="number" value="512"></div>
               <div class="field"><label>Rank</label><input id="trRank" type="number" value="16"></div>
@@ -487,8 +526,8 @@ tr:hover td { background: #1E2638; }
                 <span style="font-size:10.5px;font-weight:700;color:var(--cyan);">LOCAL SERVER RUNNER</span>
                 <span class="banner-local">100% LOCAL • ZERO CLOUD</span>
               </div>
-              <div class="field"><label>Dataset Directory</label><input id="trDataDir" type="text" placeholder="Path to captioned dataset"></div>
-              <div class="field"><label>Work / Checkpoints Directory</label><input id="trWorkDir" type="text" placeholder="Path to save cache_cpu &amp; output"></div>
+              <div class="field"><label>Dataset Directory</label><div class="row-nowrap"><input id="trDataDir" type="text" placeholder="Path to captioned dataset"><button class="btn sec sm" type="button" data-browse="trDataDir" data-browse-mode="dirs">Browse...</button></div></div>
+              <div class="field"><label>Work / Checkpoints Directory</label><div class="row-nowrap"><input id="trWorkDir" type="text" placeholder="Path to save cache_cpu &amp; output"><button class="btn sec sm" type="button" data-browse="trWorkDir" data-browse-mode="dirs">Browse...</button></div></div>
               <div class="grid-2" style="gap:8px;">
                 <div class="field"><label>Max Steps (0=all)</label><input id="trMaxSteps" type="number" value="1000"></div>
                 <div class="field"><label>Save Every Steps</label><input id="trSaveEvery" type="number" value="250"></div>
@@ -543,7 +582,8 @@ tr:hover td { background: #1E2638; }
       <section id="tab-inspect" class="view">
         <div class="card">
           <div class="row-nowrap">
-            <input id="inspPath" type="text" placeholder="Server path to .safetensors LoRA file">
+            <input id="inspPath" type="text" placeholder="Server or network path to .safetensors LoRA file">
+            <button class="btn sec" type="button" data-browse="inspPath" data-browse-mode="safetensors">Browse...</button>
             <button id="runInspBtn" class="btn" type="button">Inspect Adapter</button>
             <button id="runSidecarBtn" class="btn sec" type="button">Write Metadata .json</button>
           </div>
@@ -589,6 +629,7 @@ tr:hover td { background: #1E2638; }
         <div class="card">
           <div class="row-nowrap">
             <input id="vidSrcDir" type="text" placeholder="Folder containing MP4, WebM, MOV, MKV, GIF, or APNG clips">
+            <button class="btn sec" type="button" data-browse="vidSrcDir" data-browse-mode="dirs">Browse...</button>
             <button id="scanVidBtn" class="btn" type="button">Scan Video &amp; GIF Clips</button>
           </div>
           <div id="vidSummary" style="color:var(--muted);font-size:11.5px;margin-top:7px;">Scans clips via ffprobe, extracts keyframes for WD14/VLM consensus captioning, and normalizes 16px-aligned H.264 clips for Wan 2.1/2.2 &amp; LTX-2.</div>
@@ -613,7 +654,7 @@ tr:hover td { background: #1E2638; }
                 <select id="vidEngine"><option value="wd14">WD14 ONNX (Consensus)</option><option value="vlm">Ollama / OpenAI VLM</option></select>
               </div>
             </div>
-            <div class="field"><label>Staged Output Directory</label><input id="vidOutDir" type="text" placeholder="/data/video_staged"></div>
+            <div class="field"><label>Staged Output Directory</label><div class="row-nowrap"><input id="vidOutDir" type="text" placeholder="/data/video_staged or \\nas\video_staged"><button class="btn sec sm" type="button" data-browse="vidOutDir" data-browse-mode="dirs">Browse...</button></div></div>
             <div class="grid-4">
               <div class="field"><label>Width</label><input id="vidW" type="number" value="832"></div>
               <div class="field"><label>Height</label><input id="vidH" type="number" value="480"></div>
@@ -669,6 +710,38 @@ tr:hover td { background: #1E2638; }
   </div>
 </div>
 
+<!-- SERVER & NETWORK STORAGE BROWSER MODAL -->
+<div id="fsModal" class="modal-bg">
+  <div class="modal modal-wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+      <h3 id="fsTitle">Browse Server &amp; Network Drives</h3>
+      <button id="fsRefreshBtn" class="btn sec sm" type="button">Refresh Drives</button>
+    </div>
+    <div>
+      <div class="sec-label" style="margin:0 0 6px;">Detected Local Drives, Mapped Shares &amp; Network Mounts</div>
+      <div id="fsRoots" class="fs-roots"></div>
+    </div>
+    <div class="row-nowrap">
+      <input id="fsPathInput" type="text" placeholder="Local path, mapped drive (Z:\), SMB UNC share (\\nas\share), or mount (/mnt/nas)">
+      <button id="fsGoBtn" class="btn sec" type="button">Go</button>
+      <button id="fsUpBtn" class="btn sec" type="button" disabled>&uarr; Up</button>
+    </div>
+    <div id="fsErr" class="fs-err"></div>
+    <div class="fs-meta">
+      <div id="fsMetaLeft" class="row" style="gap:6px;">Select a drive or enter a path above.</div>
+      <input id="fsFilter" type="text" placeholder="Filter items..." style="width:200px;padding:4px 8px;font-size:11.5px;">
+    </div>
+    <div id="fsList" class="fs-list"><div class="fs-empty">Loading server storage roots...</div></div>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+      <span id="fsHint" style="font-size:11.5px;color:var(--muted);">Click a folder to open it, or click Use Current Folder.</span>
+      <div class="row">
+        <button id="fsCancelBtn" class="btn sec" type="button">Cancel</button>
+        <button id="fsUseBtn" class="btn" type="button" disabled>Use Current Folder</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
 (() => {
   'use strict';
@@ -683,7 +756,19 @@ tr:hover td { background: #1E2638; }
     activeVidJobId: null,
     lastTrainedPath: null,
     sampleObjectUrl: null,
-    sseAbort: null
+    sseAbort: null,
+    fs: {
+      targetId: null,
+      mode: 'dirs',
+      currentPath: '',
+      parentPath: null,
+      selectedFile: null,
+      roots: [],
+      entries: [],
+      isNetwork: false,
+      remoteTarget: null,
+      truncated: false
+    }
   };
 
   function setStatus(msg) { $('statusText').textContent = msg; }
@@ -803,6 +888,288 @@ tr:hover td { background: #1E2638; }
   });
   $('closeLicenseBtn').addEventListener('click', () => closeModal('licenseModal'));
 
+  // Server & Network Storage Browser (strictly DOM createElement + textContent)
+  function fmtBytes(n) {
+    if (n === null || n === undefined || Number.isNaN(Number(n))) return '';
+    const v = Number(n);
+    if (v >= 1099511627776) return (v / 1099511627776).toFixed(1) + ' TB';
+    if (v >= 1073741824) return (v / 1073741824).toFixed(1) + ' GB';
+    if (v >= 1048576) return (v / 1048576).toFixed(1) + ' MB';
+    if (v >= 1024) return (v / 1024).toFixed(1) + ' KB';
+    return v + ' B';
+  }
+
+  function showFsError(msg) {
+    const el = $('fsErr');
+    if (msg) { el.textContent = msg; el.classList.add('visible'); }
+    else { el.textContent = ''; el.classList.remove('visible'); }
+  }
+
+  function updateFsUseButton() {
+    const btn = $('fsUseBtn');
+    if (state.fs.mode === 'safetensors') {
+      btn.textContent = 'Select File';
+      btn.disabled = !state.fs.selectedFile;
+    } else {
+      btn.textContent = 'Use Current Folder';
+      btn.disabled = !state.fs.currentPath;
+    }
+  }
+
+  function renderFsRoots() {
+    const wrap = $('fsRoots');
+    wrap.textContent = '';
+    if (!state.fs.roots.length) {
+      const sp = document.createElement('span');
+      sp.style.color = 'var(--dim)';
+      sp.style.fontSize = '11.5px';
+      sp.textContent = 'No mounted drives reported — enter a path or SMB share (\\\\server\\share) directly below.';
+      wrap.appendChild(sp);
+      return;
+    }
+    const curLower = (state.fs.currentPath || '').toLowerCase();
+    for (const r of state.fs.roots) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const rootLower = (r.path || '').toLowerCase();
+      const isActive = rootLower && curLower && (curLower === rootLower || curLower.startsWith(rootLower));
+      btn.className = 'fs-chip' + (r.is_network ? ' net' : '') + (!r.is_ready ? ' offline' : '') + (isActive ? ' active' : '');
+      const cap = (r.free_bytes != null && r.total_bytes != null)
+        ? ('Free ' + fmtBytes(r.free_bytes) + ' / ' + fmtBytes(r.total_bytes))
+        : (r.is_ready ? 'Ready' : 'Offline / Wake on open');
+      btn.title = (r.label || r.path) + (r.remote_target ? (' -> ' + r.remote_target) : '') + ' (' + cap + ')';
+
+      const badge = document.createElement('span');
+      badge.className = 'fs-badge' + (r.is_network ? '' : ' local');
+      badge.textContent = r.is_network ? 'NET' : (r.kind || 'DISK');
+      btn.appendChild(badge);
+
+      const main = document.createElement('span');
+      main.textContent = r.path;
+      btn.appendChild(main);
+
+      if (r.remote_target && r.remote_target.toLowerCase() !== (r.path || '').toLowerCase()) {
+        const sub = document.createElement('span');
+        sub.className = 'fs-sub';
+        sub.textContent = r.remote_target;
+        btn.appendChild(sub);
+      } else if (r.free_bytes != null) {
+        const sub = document.createElement('span');
+        sub.className = 'fs-sub';
+        sub.textContent = fmtBytes(r.free_bytes) + ' free';
+        btn.appendChild(sub);
+      }
+
+      btn.addEventListener('click', () => browseFsPath(r.path));
+      wrap.appendChild(btn);
+    }
+  }
+
+  function commitFsSelection(val) {
+    if (!val || !state.fs.targetId) return;
+    const inp = $(state.fs.targetId);
+    if (inp) {
+      inp.value = val;
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    closeModal('fsModal');
+    setStatus('Selected ' + (state.fs.isNetwork ? 'network ' : '') + 'path: ' + val);
+  }
+
+  function renderFsEntries() {
+    const list = $('fsList');
+    list.textContent = '';
+    const q = $('fsFilter').value.trim().toLowerCase();
+    const rows = q
+      ? state.fs.entries.filter((e) => (e.name || '').toLowerCase().includes(q))
+      : state.fs.entries;
+
+    if (!rows.length) {
+      const empty = document.createElement('div');
+      empty.className = 'fs-empty';
+      empty.textContent = q
+        ? ('No items matching "' + q + '".')
+        : (state.fs.mode === 'safetensors'
+            ? 'No subfolders or .safetensors files in this directory.'
+            : 'No subfolders in this directory. Click "Use Current Folder" to select it.');
+      list.appendChild(empty);
+      return;
+    }
+
+    for (const e of rows) {
+      const row = document.createElement('div');
+      row.className = 'fs-row' + (!e.is_directory && state.fs.selectedFile === e.full_path ? ' selected' : '');
+
+      const left = document.createElement('div');
+      left.className = 'fs-row-main';
+      const kind = document.createElement('span');
+      kind.className = 'fs-row-kind ' + (e.is_directory ? 'dir' : 'file');
+      kind.textContent = e.is_directory ? 'DIR' : 'FILE';
+      const name = document.createElement('span');
+      name.className = 'fs-row-name ' + (e.is_directory ? 'dir' : 'file');
+      name.textContent = e.name || e.full_path;
+      left.append(kind, name);
+
+      const right = document.createElement('span');
+      right.className = 'fs-row-size';
+      right.textContent = e.is_directory ? 'Open ->' : fmtBytes(e.size_bytes);
+
+      row.append(left, right);
+      if (e.is_directory) {
+        row.addEventListener('click', () => browseFsPath(e.full_path));
+      } else {
+        row.addEventListener('click', () => {
+          state.fs.selectedFile = e.full_path;
+          renderFsEntries();
+          updateFsUseButton();
+        });
+        row.addEventListener('dblclick', () => commitFsSelection(e.full_path));
+      }
+      list.appendChild(row);
+    }
+  }
+
+  function renderFsMeta() {
+    const meta = $('fsMetaLeft');
+    meta.textContent = '';
+    if (!state.fs.currentPath) {
+      meta.textContent = 'Select a drive or enter a path / SMB share above.';
+      return;
+    }
+    if (state.fs.isNetwork) {
+      const nb = document.createElement('span');
+      nb.className = 'fs-badge';
+      nb.textContent = 'NETWORK';
+      meta.appendChild(nb);
+      if (state.fs.remoteTarget && state.fs.remoteTarget.toLowerCase() !== state.fs.currentPath.toLowerCase()) {
+        const rt = document.createElement('span');
+        rt.className = 'fs-sub';
+        rt.style.maxWidth = '300px';
+        rt.textContent = state.fs.remoteTarget;
+        meta.appendChild(rt);
+      }
+    }
+    const dirCount = state.fs.entries.filter((e) => e.is_directory).length;
+    const fileCount = state.fs.entries.length - dirCount;
+    const cnt = document.createElement('span');
+    cnt.textContent = dirCount + ' folder' + (dirCount === 1 ? '' : 's')
+      + (state.fs.mode !== 'dirs' ? (' • ' + fileCount + ' .safetensors') : '')
+      + (state.fs.truncated ? ' (capped)' : '');
+    meta.appendChild(cnt);
+  }
+
+  async function loadFsRoots() {
+    const data = await apiJson('/api/fs/roots');
+    state.fs.roots = data.roots || [];
+    renderFsRoots();
+    return state.fs.roots;
+  }
+
+  async function browseFsPath(pathStr, silentError) {
+    if (!pathStr) return false;
+    showFsError('');
+    $('fsList').textContent = '';
+    const loading = document.createElement('div');
+    loading.className = 'fs-empty';
+    loading.textContent = 'Loading ' + pathStr + '...';
+    $('fsList').appendChild(loading);
+    try {
+      const res = await apiJson('/api/fs/browse', {
+        method: 'POST',
+        body: JSON.stringify({ path: pathStr, mode: state.fs.mode, max_entries: 600 })
+      });
+      state.fs.currentPath = res.current_path || pathStr;
+      state.fs.parentPath = res.parent_path || null;
+      state.fs.isNetwork = !!res.is_network_path;
+      state.fs.remoteTarget = res.remote_target || null;
+      state.fs.entries = res.entries || [];
+      state.fs.truncated = !!res.truncated;
+      state.fs.selectedFile = null;
+      $('fsPathInput').value = state.fs.currentPath;
+      $('fsUpBtn').disabled = !state.fs.parentPath;
+      $('fsFilter').value = '';
+      renderFsRoots();
+      renderFsMeta();
+      renderFsEntries();
+      updateFsUseButton();
+      return true;
+    } catch (ex) {
+      if (!silentError) {
+        showFsError(ex.message);
+        $('fsList').textContent = '';
+        const errEmpty = document.createElement('div');
+        errEmpty.className = 'fs-empty';
+        errEmpty.textContent = 'Unable to open "' + pathStr + '". Check credentials/mount or choose another drive above.';
+        $('fsList').appendChild(errEmpty);
+      }
+      return false;
+    }
+  }
+
+  async function openFsBrowser(targetId, mode) {
+    state.fs.targetId = targetId;
+    state.fs.mode = mode || 'dirs';
+    state.fs.selectedFile = null;
+    state.fs.currentPath = '';
+    state.fs.parentPath = null;
+    state.fs.entries = [];
+    $('fsTitle').textContent = state.fs.mode === 'safetensors'
+      ? 'Select .safetensors File (Local or Network Drive)'
+      : 'Browse Server & Network Drives';
+    $('fsHint').textContent = state.fs.mode === 'safetensors'
+      ? 'Click a folder to open it; click a .safetensors file to select (double-click to confirm).'
+      : 'Click a folder to drill in, type a UNC share (\\\\nas\\share), or click Use Current Folder.';
+    showFsError('');
+    updateFsUseButton();
+    openModal('fsModal');
+
+    try {
+      const roots = await loadFsRoots();
+      const existing = ($(targetId) && $(targetId).value || '').trim();
+      let opened = false;
+      if (existing) {
+        opened = await browseFsPath(existing, true);
+      }
+      if (!opened) {
+        const firstReady = roots.find((r) => r.is_ready) || roots[0];
+        if (firstReady) {
+          await browseFsPath(firstReady.path, false);
+        } else {
+          $('fsList').textContent = '';
+          const d = document.createElement('div');
+          d.className = 'fs-empty';
+          d.textContent = 'Type a path or SMB UNC share (e.g. \\\\nas\\datasets) above and click Go.';
+          $('fsList').appendChild(d);
+        }
+      }
+    } catch (ex) {
+      showFsError(ex.message);
+    }
+  }
+
+  document.querySelectorAll('[data-browse]').forEach((btn) => {
+    btn.addEventListener('click', () => openFsBrowser(btn.dataset.browse, btn.dataset.browseMode || 'dirs'));
+  });
+  $('fsRefreshBtn').addEventListener('click', async () => {
+    try { await loadFsRoots(); } catch (ex) { showFsError(ex.message); }
+  });
+  $('fsGoBtn').addEventListener('click', () => browseFsPath($('fsPathInput').value.trim(), false));
+  $('fsPathInput').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); browseFsPath($('fsPathInput').value.trim(), false); }
+  });
+  $('fsUpBtn').addEventListener('click', () => { if (state.fs.parentPath) browseFsPath(state.fs.parentPath, false); });
+  $('fsFilter').addEventListener('input', renderFsEntries);
+  $('fsCancelBtn').addEventListener('click', () => closeModal('fsModal'));
+  $('fsUseBtn').addEventListener('click', () => {
+    commitFsSelection(state.fs.mode === 'safetensors' ? state.fs.selectedFile : state.fs.currentPath);
+  });
+  $('fsModal').addEventListener('click', (ev) => {
+    if (ev.target === $('fsModal')) closeModal('fsModal');
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && $('fsModal').classList.contains('open')) closeModal('fsModal');
+  });
+
   // Health & Jobs
   async function checkHealth() {
     const pill = $('healthPill');
@@ -813,9 +1180,9 @@ tr:hover td { background: #1E2638; }
       const dot = document.createElement('span'); dot.className = 'dot';
       pill.appendChild(dot);
       pill.appendChild(document.createTextNode(
-        (h.auth_required && !state.apiKey ? 'AUTH REQUIRED' : 'ONLINE') + ' • v' + (h.version || '0.3.0') + ' • ' + (h.cpu_logical_cores || '?') + 'T'
+        (h.auth_required && !state.apiKey ? 'AUTH REQUIRED' : 'ONLINE') + ' • v' + (h.version || '0.4.2') + ' • ' + (h.cpu_logical_cores || '?') + 'T'
       ));
-      $('footerVer').textContent = 'v' + (h.version || '0.3.0') + ' • © 2026 Daniel Elliott / Barrer Software';
+      $('footerVer').textContent = 'v' + (h.version || '0.4.2') + ' • © 2026 Daniel Elliott / Barrer Software';
       $('statusMeta').textContent = (h.bind_host ? (h.bind_host + ':' + h.bind_port + ' | ') : '') + (h.os || '') + ' | active jobs: ' + (h.active_jobs || 0);
       if (h.auth_required && !state.apiKey) openModal('authModal');
     } catch {

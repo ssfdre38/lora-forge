@@ -60,6 +60,7 @@ public static class TestRunner
             Test("CheckpointSamplingAndV02Metadata", TestCheckpointSamplingAndV02Metadata);
             Test("EmbeddedWebUiAndHeadlessEndpointsV03", () => TestEmbeddedWebUiAndHeadlessEndpointsAsync(tempRoot).GetAwaiter().GetResult());
             Test("ServerConfigAndCustomBindAddressV04", () => TestServerConfigAndCustomBindAddressAsync(tempRoot).GetAwaiter().GetResult());
+            Test("NetworkStorageBrowserAndNasResilienceV042", () => TestNetworkStorageBrowserAndNasResilienceAsync(tempRoot).GetAwaiter().GetResult());
         }
         finally
         {
@@ -1727,6 +1728,124 @@ public static class TestRunner
                 caughtConflict = true;
             }
             Assert(caughtConflict, "Starting a second server on an occupied port must throw a clear 'already in use' InvalidOperationException");
+        }
+        finally
+        {
+            await server.StopAsync();
+        }
+    }
+
+    private static async Task TestNetworkStorageBrowserAndNasResilienceAsync(string tempRoot)
+    {
+        // 1. Assembly version check >= 0.4.2
+        Version? asmVer = typeof(StorageBrowser).Assembly.GetName().Version;
+        Assert(asmVer is not null && asmVer >= new Version(0, 4, 2, 0), $"Expected LoraForge.Core assembly version >= 0.4.2, got {asmVer}");
+
+        // 2. Network path classification (UNC backslash + forward slash vs local path)
+        Assert(StorageBrowser.IsNetworkPath(@"\\nas-box\datasets\lora_v1"), "Expected Windows SMB UNC backslash path to be detected as network path");
+        Assert(StorageBrowser.IsNetworkPath("//192.168.1.50/media/clips"), "Expected SMB UNC forward-slash path to be detected as network path");
+        Assert(!StorageBrowser.IsNetworkPath(tempRoot), "Expected local temp directory to be classified as non-network");
+
+        // 3. Cross-platform storage root discovery
+        var roots = StorageBrowser.ListRoots();
+        Assert(roots.Count >= 1 && roots.Any(r => r.IsReady), "Expected StorageBrowser.ListRoots() to return at least one ready root");
+
+        // 4. NAS junk/recycle folder exclusion in StorageBrowser, DatasetScanner, and CaptionCurator
+        string nasSim = Path.Combine(tempRoot, "nas_sim_v042");
+        string validSub = Path.Combine(nasSim, "valid_sub");
+        string recycleDir = Path.Combine(nasSim, "#recycle");
+        string synoDir = Path.Combine(nasSim, "@eaDir");
+        string trashDir = Path.Combine(nasSim, ".Trash-1000");
+        Directory.CreateDirectory(validSub);
+        Directory.CreateDirectory(recycleDir);
+        Directory.CreateDirectory(synoDir);
+        Directory.CreateDirectory(trashDir);
+
+        File.WriteAllBytes(Path.Combine(validSub, "clean.png"), MakeFakePng(512, 512, payloadSalt: 11));
+        File.WriteAllText(Path.Combine(validSub, "clean.txt"), "concept_style, clean portrait");
+        File.WriteAllBytes(Path.Combine(recycleDir, "deleted.png"), MakeFakePng(512, 512, payloadSalt: 22));
+        File.WriteAllText(Path.Combine(recycleDir, "deleted.txt"), "deleted_recycle_garbage");
+        File.WriteAllBytes(Path.Combine(synoDir, "thumb.png"), MakeFakePng(512, 512, payloadSalt: 33));
+        File.WriteAllBytes(Path.Combine(trashDir, "trashed.png"), MakeFakePng(512, 512, payloadSalt: 44));
+        WriteMockSafeTensors(Path.Combine(nasSim, "adapter.safetensors"), "{\"__metadata__\":{\"ss_network_dim\":\"16\"}}", 32);
+        File.WriteAllText(Path.Combine(nasSim, "notes.txt"), "plain text file");
+
+        var dirsOnly = StorageBrowser.Browse(nasSim, "dirs");
+        Assert(dirsOnly.Entries.Count == 1 && dirsOnly.Entries[0].Name == "valid_sub" && dirsOnly.Entries[0].IsDirectory,
+            $"Expected only valid_sub in dirs mode (skipping #recycle/@eaDir/.Trash-1000 and files), got: {string.Join(", ", dirsOnly.Entries.Select(e => e.Name))}");
+
+        var stBrowse = StorageBrowser.Browse(nasSim, "safetensors");
+        Assert(stBrowse.Entries.Any(e => e.IsDirectory && e.Name == "valid_sub"), "Expected valid_sub in safetensors mode");
+        Assert(stBrowse.Entries.Any(e => !e.IsDirectory && e.Name == "adapter.safetensors"), "Expected adapter.safetensors in safetensors mode");
+        Assert(!stBrowse.Entries.Any(e => e.Name == "notes.txt"), "Expected notes.txt filtered out in safetensors mode");
+        Assert(!stBrowse.Entries.Any(e => e.Name is "#recycle" or "@eaDir" or ".Trash-1000"), "Expected NAS recycle/meta folders excluded");
+
+        // Passing a file path to Browse resolves to its parent directory
+        var fromFile = StorageBrowser.Browse(Path.Combine(nasSim, "adapter.safetensors"), "safetensors");
+        Assert(string.Equals(Path.GetFullPath(fromFile.CurrentPath).TrimEnd(Path.DirectorySeparatorChar), Path.GetFullPath(nasSim).TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase),
+            "Expected browsing a file path to resolve cleanly to its parent directory");
+
+        // DatasetScanner skips #recycle, @eaDir, .Trash-1000 completely
+        var scan = DatasetScanner.Scan(nasSim, new DatasetScanOptions
+        {
+            TargetResolution = 512,
+            MinShortSide = 256,
+            ComputeContentHashes = true,
+            UsePersistentIndex = false
+        });
+        Assert(scan.StaticImageCount == 1 && scan.CuratedCleanCount == 1,
+            $"Expected 1 static clean image after skipping NAS recycle/meta folders, got static={scan.StaticImageCount}, clean={scan.CuratedCleanCount}");
+        Assert(!scan.Entries.Any(e => e.RelativePath.Contains("#recycle", StringComparison.OrdinalIgnoreCase)
+                                   || e.RelativePath.Contains("@eaDir", StringComparison.OrdinalIgnoreCase)
+                                   || e.RelativePath.Contains(".Trash-", StringComparison.OrdinalIgnoreCase)),
+            "Expected zero entries from #recycle, @eaDir, or .Trash-* in DatasetScanner output");
+
+        // CaptionCurator skips #recycle/deleted.txt
+        var capStats = CaptionCurator.Analyze(nasSim);
+        Assert(!capStats.TopTags.Any(t => t.Tag.Contains("deleted_recycle_garbage", StringComparison.OrdinalIgnoreCase)),
+            "Expected CaptionCurator to ignore caption files inside #recycle");
+
+        // 5. Authenticated /api/fs/roots & /api/fs/browse + embedded Web UI modal check
+        const string apiKey = "fs-browser-secret-v042";
+        using var server = new LoraForgeApiServer(new LoraForgeApiServerOptions
+        {
+            Host = "127.0.0.1",
+            Port = 0,
+            ApiKey = apiKey
+        });
+        server.Start();
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{server.BoundPort}"), Timeout = TimeSpan.FromSeconds(15) };
+
+            string uiHtml = await http.GetStringAsync("/");
+            Assert(uiHtml.Contains("id=\"fsModal\"", StringComparison.Ordinal)
+                && uiHtml.Contains("/api/fs/roots", StringComparison.Ordinal)
+                && uiHtml.Contains("/api/fs/browse", StringComparison.Ordinal),
+                "Expected embedded Web UI HTML to include #fsModal and /api/fs/* endpoints");
+
+            // Unauthenticated /api/fs/* MUST return 401
+            var unauthRoots = await http.GetAsync("/api/fs/roots");
+            Assert(unauthRoots.StatusCode == HttpStatusCode.Unauthorized, $"Expected 401 on GET /api/fs/roots without auth, got {unauthRoots.StatusCode}");
+            var unauthBrowse = await http.PostAsync("/api/fs/browse", new StringContent(JsonSerializer.Serialize(new { path = nasSim, mode = "dirs" }), Encoding.UTF8, "application/json"));
+            Assert(unauthBrowse.StatusCode == HttpStatusCode.Unauthorized, $"Expected 401 on POST /api/fs/browse without auth, got {unauthBrowse.StatusCode}");
+
+            // Authenticated requests succeed
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            using (var rDoc = JsonDocument.Parse(await http.GetStringAsync("/api/fs/roots")))
+            {
+                Assert(rDoc.RootElement.GetProperty("roots").GetArrayLength() >= 1, "Expected non-empty roots array from /api/fs/roots");
+            }
+
+            var browseResp = await http.PostAsync("/api/fs/browse",
+                new StringContent(JsonSerializer.Serialize(new { path = nasSim, mode = "safetensors" }), Encoding.UTF8, "application/json"));
+            Assert(browseResp.StatusCode == HttpStatusCode.OK, $"Expected 200 on POST /api/fs/browse, got {browseResp.StatusCode}");
+            using (var bDoc = JsonDocument.Parse(await browseResp.Content.ReadAsStringAsync()))
+            {
+                var names = bDoc.RootElement.GetProperty("entries").EnumerateArray().Select(e => e.GetProperty("name").GetString()).ToList();
+                Assert(names.Contains("valid_sub") && names.Contains("adapter.safetensors") && !names.Contains("#recycle") && !names.Contains("notes.txt"),
+                    $"Unexpected /api/fs/browse entries: {string.Join(", ", names)}");
+            }
         }
         finally
         {

@@ -219,9 +219,10 @@ public static class CaptionCurator
     }
 
     private static string[] EnumerateCaptionFiles(string fullRoot) =>
-        Directory.EnumerateFiles(fullRoot, "*", SearchOption.AllDirectories)
+        Directory.EnumerateFiles(fullRoot, "*", StorageBrowser.CreateSafeRecursiveOptions())
             .Where(f =>
             {
+                if (StorageBrowser.IsIgnoredNasOrSystemPath(fullRoot, f)) return false;
                 string ext = Path.GetExtension(f);
                 return ext.Equals(".txt", StringComparison.OrdinalIgnoreCase)
                     || ext.Equals(".caption", StringComparison.OrdinalIgnoreCase);

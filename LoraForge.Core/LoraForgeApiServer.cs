@@ -314,6 +314,29 @@ public sealed class LoraForgeApiServer : IDisposable
             return;
         }
 
+        // Authenticated server & network storage browser (local drives, Windows mapped/SMB UNC shares, Linux NFS/CIFS mounts)
+        if (method == "GET" && path == "/api/fs/roots")
+        {
+            var roots = StorageBrowser.ListRoots();
+            await WriteJsonAsync(stream, 200, new
+            {
+                os = RuntimeInformation.OSDescription,
+                is_windows = OperatingSystem.IsWindows(),
+                roots
+            }, ct).ConfigureAwait(false);
+            return;
+        }
+        if (method == "POST" && path == "/api/fs/browse")
+        {
+            using var doc = ParseJsonBody(req.Body);
+            string browsePath = RequireStr(doc.RootElement, "path");
+            string mode = GetStr(doc.RootElement, "mode", "all");
+            int maxEntries = GetInt(doc.RootElement, "max_entries", 500);
+            var listing = StorageBrowser.Browse(browsePath, mode, maxEntries);
+            await WriteJsonAsync(stream, 200, listing, ct).ConfigureAwait(false);
+            return;
+        }
+
         // Job management & live SSE endpoints
         if (method == "GET" && path == "/api/jobs")
         {
@@ -512,7 +535,7 @@ public sealed class LoraForgeApiServer : IDisposable
 
     private object BuildHealthPayload()
     {
-        string ver = typeof(LoraForgeApiServer).Assembly.GetName().Version?.ToString(3) ?? "0.4.1";
+        string ver = typeof(LoraForgeApiServer).Assembly.GetName().Version?.ToString(3) ?? "0.4.2";
         int active = _jobs.Values.Count(j => j.Status is "queued" or "running" or "stopping");
         return new
         {

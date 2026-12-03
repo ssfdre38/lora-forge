@@ -138,7 +138,8 @@ public static class VideoDatasetEngine
         bool useFfprobe = options.UseFfprobe && IsFfprobeAvailable();
 
         var candidateFiles = new List<string>();
-        var allFiles = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+        var allFiles = Directory.EnumerateFiles(root, "*", StorageBrowser.CreateSafeRecursiveOptions())
+            .Where(f => !StorageBrowser.IsIgnoredNasOrSystemPath(root, f))
             .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
@@ -168,7 +169,8 @@ public static class VideoDatasetEngine
         int done = 0;
         var bag = new ConcurrentBag<VideoClipEntry>();
 
-        int dop = Math.Clamp(Environment.ProcessorCount, 1, 8);
+        bool isNetwork = StorageBrowser.IsNetworkPath(root);
+        int dop = isNetwork ? Math.Clamp(Environment.ProcessorCount, 1, 2) : Math.Clamp(Environment.ProcessorCount, 1, 8);
         await Parallel.ForEachAsync(candidateFiles, new ParallelOptions { MaxDegreeOfParallelism = dop, CancellationToken = ct }, async (path, token) =>
         {
             var entry = await ProbeSingleClipAsync(root, path, options, useFfprobe, token).ConfigureAwait(false);

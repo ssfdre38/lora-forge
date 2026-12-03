@@ -543,7 +543,11 @@ public partial class MainWindow : Window
         ScanBtn.IsEnabled = false;
         ScanCancelBtn.IsEnabled = true;
         SetGlobalProgress(true, indeterminate: true);
-        StatusText.Text = $"Scanning {rootDir}...";
+        bool isNet = StorageBrowser.IsNetworkPath(rootDir);
+        string? remoteTarget = isNet ? StorageBrowser.TryResolveRemoteTarget(rootDir) : null;
+        StatusText.Text = isNet
+            ? $"Scanning network storage {rootDir}{(remoteTarget is not null && !remoteTarget.Equals(rootDir, StringComparison.OrdinalIgnoreCase) ? $" ({remoteTarget})" : "")} (NAS-safe concurrency)..."
+            : $"Scanning {rootDir}...";
 
         int targetRes = int.TryParse((ScanTargetResBox.SelectedItem as ComboBoxItem)?.Content?.ToString(), out int r) ? r : 512;
         int minSide = int.TryParse(ScanMinSideBox.Text, out int ms) ? ms : 384;

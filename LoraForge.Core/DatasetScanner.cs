@@ -49,8 +49,8 @@ public static class DatasetScanner
             (existingIndex, indexExisted) = DatasetIndexStore.TryLoad(fullRoot);
         }
 
-        var allPaths = Directory.EnumerateFiles(fullRoot, "*", SearchOption.AllDirectories)
-            .Where(p => !DatasetIndexStore.IsInternalMetadataFile(p))
+        var allPaths = Directory.EnumerateFiles(fullRoot, "*", StorageBrowser.CreateSafeRecursiveOptions())
+            .Where(p => !DatasetIndexStore.IsInternalMetadataFile(p) && !StorageBrowser.IsIgnoredNasOrSystemPath(fullRoot, p))
             .ToArray();
         var captionFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -67,9 +67,12 @@ public static class DatasetScanner
         int cacheHits = 0;
         int cacheMisses = 0;
 
+        bool isNetwork = StorageBrowser.IsNetworkPath(fullRoot);
+        int dop = isNetwork ? Math.Min(4, Math.Max(2, Environment.ProcessorCount)) : Math.Max(2, Environment.ProcessorCount);
+
         Parallel.For(0, allPaths.Length, new ParallelOptions
         {
-            MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount),
+            MaxDegreeOfParallelism = dop,
             CancellationToken = ct
         }, i =>
         {

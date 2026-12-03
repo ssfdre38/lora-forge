@@ -47,6 +47,7 @@ public static class Program
                 "inspect" => RunInspect(rest),
                 "convert" => RunConvert(rest),
                 "haven-check" => RunHavenCheckAsync(rest).GetAwaiter().GetResult(),
+                "drives" or "storage" => RunDrives(rest),
                 "serve" => RunServeAsync(rest).GetAwaiter().GetResult(),
                 _ => UnknownCommand(cmd)
             };
@@ -806,8 +807,8 @@ public static class Program
             }
             Console.WriteLine($"  Config : {ServerConfigStore.GetDefaultConfigPath()}");
             Console.WriteLine($"  Auth   : {(string.IsNullOrWhiteSpace(cfg.ApiKey) ? "Disabled (loopback only)" : "Bearer token required")}");
-            Console.WriteLine("  Routes : GET /, /api/health, /api/license, /api/jobs, /api/jobs/{id}/events (SSE), /api/jobs/{id}/sample");
-            Console.WriteLine("           POST /api/scan, /api/video/scan, /api/tags/analyze, /api/tags/apply, /api/emit, /api/inspect, /api/convert, /api/haven/check, /api/haven/render");
+            Console.WriteLine("  Routes : GET /, /api/health, /api/license, /api/fs/roots, /api/jobs, /api/jobs/{id}/events (SSE), /api/jobs/{id}/sample");
+            Console.WriteLine("           POST /api/fs/browse, /api/scan, /api/video/scan, /api/tags/analyze, /api/tags/apply, /api/emit, /api/inspect, /api/convert, /api/haven/check, /api/haven/render");
             Console.WriteLine("           POST /api/jobs/prep, /api/jobs/wd14, /api/jobs/caption, /api/jobs/train-cpu, /api/jobs/video-caption, /api/jobs/video-prep, /api/jobs/{id}/stop");
             if (openBrowser)
             {
@@ -836,6 +837,37 @@ public static class Program
         }
     }
 
+    private static int RunDrives(string[] args)
+    {
+        var roots = StorageBrowser.ListRoots();
+        if (HasFlag(args, "--json"))
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { roots }, new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower
+            }));
+            return 0;
+        }
+
+        Console.WriteLine("Detected Local & Network Storage Roots:");
+        foreach (var r in roots)
+        {
+            string tag = r.IsNetwork ? "NETWORK" : r.Kind.ToUpperInvariant();
+            string space = r.FreeBytes.HasValue && r.TotalBytes.HasValue
+                ? $" ({FormatSize(r.FreeBytes.Value)} free / {FormatSize(r.TotalBytes.Value)})"
+                : string.Empty;
+            string status = r.IsReady ? string.Empty : " [OFFLINE]";
+            string target = !string.IsNullOrWhiteSpace(r.RemoteTarget) ? $" -> {r.RemoteTarget}" : string.Empty;
+            Console.WriteLine($"  {r.Path,-24} [{tag,-9}] {r.Label}{target}{space}{status}");
+        }
+        if (OperatingSystem.IsWindows())
+        {
+            Console.WriteLine("Tip: You can also pass any SMB UNC path directly (e.g. \\\\nas\\share\\datasets).");
+        }
+        return 0;
+    }
+
     private static int UnknownCommand(string cmd)
     {
         Console.Error.WriteLine($"Unknown command '{cmd}'. Run --help for usage.");
@@ -860,6 +892,7 @@ public static class Program
               inspect     <adapter.safetensors> [--write-sidecar] [--trigger word]
               convert     <in.safetensors> <out.safetensors> [--arch sd15|sdxl|ponyxl|flux1] [--alpha 16] [--trigger word]
               haven-check [--url http://127.0.0.1:1234]
+              drives      [--json] (list local drives, mapped Windows network drives, active SMB shares & Linux NFS/CIFS mounts)
               serve       [--host 127.0.0.1|vpn_ip|0.0.0.0] [--port 7865] [--api-key secret] [--save-config] [--list-ips] [--open] [--allow-insecure-remote]
               --version   Show version and copyright metadata
               --license   Show AGPLv3 / Commercial / Resell license notices & source URL
@@ -869,7 +902,7 @@ public static class Program
     private static void PrintVersion()
     {
         var asm = typeof(Program).Assembly;
-        string ver = asm.GetName().Version?.ToString(3) ?? "0.4.1";
+        string ver = asm.GetName().Version?.ToString(3) ?? "0.4.2";
         Console.WriteLine($"LoRA Forge v{ver}");
         Console.WriteLine("Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.");
         Console.WriteLine("License: AGPL-3.0-only OR LicenseRef-LoraForge-Commercial (run --license for details)");
